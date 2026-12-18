@@ -602,6 +602,7 @@ class PolicyTests(unittest.TestCase):
             epochs=2,
             ref_model=ref_model,
             ref_kl_coef=0.05,
+            ref_kl_mode="joint",
         )
         self.assertFalse(m["critic_only"])
         self.assertTrue(
@@ -610,6 +611,25 @@ class PolicyTests(unittest.TestCase):
         self.assertGreaterEqual(m["ref_kl"], -1e-6)
         for p0, p1 in zip(ref_before, ref_model.parameters()):
             self.assertTrue(torch.equal(p0, p1))
+        # Also verify macro-only kind mode stays functional.
+        with torch.no_grad():
+            joint2, _, vals2, _, _ = self.model(self.x)
+        recs2 = [
+            (raw[i], acts[i], joint2[i, acts[i]].item(), vals2[i].item(), rets[i], rets[i] - vals2[i].item(), weights[i])
+            for i in range(3)
+        ]
+        m_kind = update(
+            self.model,
+            dev,
+            opt,
+            recs2,
+            batch_size=3,
+            epochs=1,
+            ref_model=ref_model,
+            ref_kl_coef=0.05,
+            ref_kl_mode="kind",
+        )
+        self.assertGreaterEqual(m_kind["ref_kl"], -1e-6)
 
     def test_hierarchical_entropy_has_no_type_bias(self):
         self.model.zero_grad(set_to_none=True)

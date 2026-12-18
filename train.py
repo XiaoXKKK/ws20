@@ -624,6 +624,7 @@ def update(
     dual_clip=3.0,
     ref_model=None,
     ref_kl_coef=0.0,
+    ref_kl_mode="joint",
 ):
     model.train()
     if ref_model is not None:
@@ -700,19 +701,31 @@ def update(
                 if not critic_only and ref_model is not None and ref_kl_coef > 0:
                     with torch.no_grad():
                         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=bf16):
-                            _, kind_ref, _, _, _ = ref_model(x)
-                    present = (
-                        torch.zeros_like(kind).scatter_add_(1, groups, legal.float()) > 0
-                    )
-                    p_ref = kind_ref.exp() * present
-                    kl_row = (
-                        p_ref
-                        * (
-                            kind_ref.masked_fill(~present, 0.0)
-                            - kind.masked_fill(~present, 0.0)
+                            logp_ref, kind_ref, _, _, _ = ref_model(x)
+                    if ref_kl_mode == "joint":
+                        p_ref = logp_ref.exp() * legal
+                        kl_row = (
+                            p_ref
+                            * (
+                                logp_ref.masked_fill(~legal, 0.0)
+                                - logp.masked_fill(~legal, 0.0)
+                            )
+                        ).sum(1)
+                    else:
+                        present = (
+                            torch.zeros_like(kind).scatter_add_(1, groups, legal.float()) > 0
                         )
-                    ).sum(1)
-                    wp = wb * (x["global_vec"][:, 6] > 0.5).float()
+                        p_ref = kind_ref.exp() * present
+                        kl_row = (
+                            p_ref
+                            * (
+                                kind_ref.masked_fill(~present, 0.0)
+                                - kind.masked_fill(~present, 0.0)
+                            )
+                        ).sum(1)
+                    # Anchor prep and card-draft decisions (keep BAND_DRAFT free for PPO).
+                    anchor_m = (x["global_vec"][:, 6] > 0.5) | (x["global_vec"][:, 5] > 0.5)
+                    wp = wb * anchor_m.float()
                     wp_sum = wp.sum()
                     if wp_sum.item() > 0:
                         ref_kl = (wp * kl_row).sum() / wp_sum
@@ -881,11 +894,23 @@ def main():
     )
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--lr", type=float, default=2e-4)
+    p.add_argument(
+        "--critic-lr",
+        type=float,
+        default=0.0,
+        help="separate LR for value head (0 = same as --lr)",
+    )
     p.add_argument("--min-lr-ratio", type=float, default=1.0)
     p.add_argument("--epochs", type=int, default=3)
     p.add_argument("--target-kl", type=float, default=0.025)
     p.add_argument("--dual-clip", type=float, default=3.0)
     p.add_argument("--critic-warmup", type=int, default=5)
+    p.add_argument(
+        "--actor-warmup",
+        type=int,
+        default=0,
+        help="linear actor+trunk LR warmup batches after critic-warmup",
+    )
     p.add_argument("--seed-repeats", type=int, default=2)
     p.add_argument("--lam-prep", type=float, default=0.998)
     p.add_argument("--lam-round", type=float, default=0.96)
@@ -909,6 +934,12 @@ def main():
     )
     p.add_argument("--ref-kl", type=float, default=0.0, help="initial KL anchor weight to --init")
     p.add_argument("--ref-kl-final", type=float, default=0.0, help="final annealed KL anchor weight")
+    p.add_argument(
+        "--ref-kl-mode",
+        choices=("joint", "kind"),
+        default="joint",
+        help="anchor full joint action distribution or macro action types only",
+    )
     p.add_argument(
         "--handoff-data",
         type=Path,
@@ -951,6 +982,8 @@ def main():
         or ent_cond_final < 0
         or not np.isfinite(a.lr)
         or a.lr <= 0
+        or not np.isfinite(a.critic_lr)
+        or a.critic_lr < 0
         or not (0.0 < a.min_lr_ratio <= 1.0)
         or not np.isfinite(a.target_kl)
         or a.target_kl < 0
@@ -989,7 +1022,13 @@ def main():
         p.error("invalid float hyperparameter")
     if min(a.envs, a.games, a.batch_size, a.max_batches, a.epochs, a.seed_repeats) < 1:
         p.error("positive sizes required")
-    if a.critic_warmup < 0 or a.eval_every < 0 or a.eval_games < 1 or a.schedule_batches < 0:
+    if (
+        a.critic_warmup < 0
+        or a.actor_warmup < 0
+        or a.eval_every < 0
+        or a.eval_games < 1
+        or a.schedule_batches < 0
+    ):
         p.error("invalid warmup, schedule, or eval settings")
     if not (2 <= a.handoff_round <= MAX_ROUND):
         p.error("--handoff-round must be in 2..15")
@@ -1025,7 +1064,16 @@ def main():
     model = Policy().to(device)
     ema_model = copy.deepcopy(model) if a.ema_decay > 0 else None
     ref_model = None
-    optimizer = torch.optim.AdamW(model.parameters(), lr=a.lr)
+    critic_lr = a.critic_lr if a.critic_lr > 0 else a.lr
+    val_param_set = set(model.value.parameters())
+    actor_params = [p for p in model.parameters() if p not in val_param_set]
+    critic_params = list(model.value.parameters())
+    optimizer = torch.optim.AdamW(
+        [
+            {"params": actor_params, "lr": a.lr},
+            {"params": critic_params, "lr": critic_lr},
+        ]
+    )
     start = 0
     schedule_total = a.schedule_batches or a.max_batches
     best_eval = (-1, -1, -1.0, -1.0, -1.0, -1, -1.0)
@@ -1072,6 +1120,9 @@ def main():
                 or (fixed_band or "") != state.get("fixed_band", "")
                 or a.ref_kl != state.get("ref_kl", 0.0)
                 or a.ref_kl_final != state.get("ref_kl_final", 0.0)
+                or a.ref_kl_mode != state.get("ref_kl_mode", "kind")
+                or critic_lr != state.get("critic_lr", a.lr)
+                or a.actor_warmup != state.get("actor_warmup", 0)
             ):
                 raise RuntimeError("changed training inputs")
             start, origin = state["completed"], state["origin"]
@@ -1110,7 +1161,19 @@ def main():
             cur_ref_kl = a.ref_kl + frac * (a.ref_kl_final - a.ref_kl)
             cur_ent_type = a.ent_type + frac * (ent_type_final - a.ent_type)
             cur_ent_cond = a.ent_cond + frac * (ent_cond_final - a.ent_cond)
-            cur_lr = a.lr if critic_only else a.lr * (1.0 - frac * (1.0 - a.min_lr_ratio))
+            decay = 1.0 - frac * (1.0 - a.min_lr_ratio)
+            if critic_only:
+                cur_lr = 0.0
+                cur_critic_lr = critic_lr
+            else:
+                actor_step = iteration - a.critic_warmup
+                warm = (
+                    min(1.0, (actor_step + 1) / float(a.actor_warmup))
+                    if a.actor_warmup > 0
+                    else 1.0
+                )
+                cur_lr = a.lr * decay * warm
+                cur_critic_lr = critic_lr * decay
 
             offset = 400_000_000 if a.eval else 300_000_000
             n_handoff_unique = (
@@ -1163,8 +1226,8 @@ def main():
                 round_weight_cap=a.round_weight_cap,
                 fixed_band=fixed_band,
             )
-            for pg in optimizer.param_groups:
-                pg["lr"] = cur_lr
+            optimizer.param_groups[0]["lr"] = cur_lr
+            optimizer.param_groups[1]["lr"] = cur_critic_lr
             metrics = (
                 {}
                 if a.eval
@@ -1183,6 +1246,7 @@ def main():
                     dual_clip=a.dual_clip,
                     ref_model=ref_model,
                     ref_kl_coef=cur_ref_kl,
+                    ref_kl_mode=a.ref_kl_mode,
                 )
             )
             if not a.eval and ema_model is not None:
@@ -1199,6 +1263,8 @@ def main():
                 fixed_band=fixed_band or "",
                 shaping_scale=round(cur_shaping, 4),
                 ref_kl_coef=round(cur_ref_kl, 5),
+                lr=round(cur_lr, 8),
+                critic_lr=round(cur_critic_lr, 8),
                 timeout_cost=a.timeout_cost,
                 seed_repeats=1 if a.eval else a.seed_repeats,
                 games=results,
@@ -1396,6 +1462,9 @@ def main():
                     "fixed_band": fixed_band or "",
                     "ref_kl": a.ref_kl,
                     "ref_kl_final": a.ref_kl_final,
+                    "ref_kl_mode": a.ref_kl_mode,
+                    "critic_lr": critic_lr,
+                    "actor_warmup": a.actor_warmup,
                     "ent_type": a.ent_type,
                     "ent_type_final": ent_type_final,
                     "ent_cond": a.ent_cond,
