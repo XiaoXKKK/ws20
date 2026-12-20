@@ -1,0 +1,2 @@
+# Additional dependency for the Gym training environment
+PyYAML>=6.0.2,<7

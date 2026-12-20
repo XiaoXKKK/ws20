@@ -143,6 +143,12 @@ def _build_catalog():
         {rec["baseId"] for rec in chess_raw.values() if isinstance(rec.get("baseId"), str) and rec["baseId"]}
     )
     chess_vocab = _make_vocab(chess_bases)
+    # Re-deploying these operators may grant summons or fire a deploy trait.
+    traits = {g["operatorTrait"]["charId"] for g in _load_json("garrisons.json").values()
+              if g.get("operatorTrait")}
+    special = {rec.get("baseId") for rec in chess_raw.values()
+               if rec.get("tokens") or rec.get("isDiy") or rec.get("charId") in traits}
+    plain_chess = frozenset(v for k, v in chess_vocab.items() if k not in special)
 
     item_keys = sorted(items_raw.keys())
     item_vocab = _make_vocab(item_keys)
@@ -531,6 +537,7 @@ def _build_catalog():
         )
 
     return {
+        "plain_chess": plain_chess,
         "bond_ids": bond_ids,
         "vocabs": {
             "chess": chess_vocab,
@@ -558,6 +565,7 @@ def _build_catalog():
 
 _DATA = _build_catalog()
 BOND_IDS: list[str] = _DATA["bond_ids"]
+PLAIN_CHESS = _DATA["plain_chess"]
 VOCABS: dict[str, dict[str, int]] = _DATA["vocabs"]
 
 CHESS_VOCAB_SIZE = 2 + len(VOCABS["chess"])

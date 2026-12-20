@@ -4,6 +4,7 @@ import json
 import random
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,16 +16,20 @@ from ash_sim.ai_env import NUM_ACTIONS, _action_mask, encode_action
 from ws20.balance import Board, build, classify, select
 from ws20.catalog import (
     CHESS_CATALOG,
+    PLAIN_CHESS,
     ENEMY_CATALOG,
     ITEM_BOND_LUT,
     ITEM_CATALOG,
     VOCABS,
     catalog_id,
 )
+from ws20.compare import metrics
 from ws20.model import (
     BOND_IDS,
+    LOGIT_SOFT_CAP,
     PHASE_COLS,
     Policy,
+    distribution,
     hierarchical_entropy,
     imitation_loss,
 )
@@ -32,13 +37,20 @@ from ws20.pretrain import dataset
 from ws20.tracker import PrepTracker
 from ws20.train import (
     ROUND_SQ_SUM,
+    Sample,
     active_bond_layers,
+    adjust_kl_lr_mult,
+    auxiliary_loss,
+    auxiliary_targets,
+    is_micro,
+    policy_inputs,
     assault_boss_progress,
     board_quality,
     episode_gae,
     fixed_band_action,
     hidden_boss_progress,
     hidden_speed_bonus,
+    play,
     policy_frames,
     remaining,
     round_clear_reward,
@@ -235,27 +247,28 @@ class BalanceTests(unittest.TestCase):
                 obs["unit_tokens"][0, 10 + idx, 6] = 1.0 if golden else 0.0
             obs["bond_mask"][0, 0] = 1
             obs["bond_tokens"][0, 0, 10] = 1.0  # active
-            obs["bond_tokens"][0, 0, 3] = active_layers_val / 60.0
+            obs["bond_tokens"][0, 0, 3] = np.log1p(active_layers_val) / 5.0
             obs["bond_mask"][0, 1] = 1
             obs["bond_tokens"][0, 1, 10] = 0.0  # inactive -> ignored
-            obs["bond_tokens"][0, 1, 3] = inactive_layers_val / 60.0
+            obs["bond_tokens"][0, 1, 3] = np.log1p(inactive_layers_val) / 5.0
             return obs.view(np.uint8).flatten().copy()
 
         f1 = make_frame([(1, False, True), (1, False, True), (5, True, False)], 12.0, 90.0)
         f2 = make_frame([(4, True, True)] * 4, 60.0, 120.0)
         f_combo = make_frame(
-            [(5, True, True)] * 3 + [(2, False, True)] * 5, 100.0, 0.0
+            [(5, True, True)] * 3 + [(2, False, True)] * 5, 450.0, 0.0
         )
         # Route-2 board_quality: 40% fill + 60% Top-3 carry (excludes tokens & doesn't penalize low-tier supports).
         self.assertAlmostEqual(
             board_quality(f1), 0.40 * (2 / 8) + 0.60 * (2.0 / 22.5), places=5
         )
-        self.assertAlmostEqual(active_bond_layers(f1), 12.0, places=5)
+        self.assertAlmostEqual(active_bond_layers(f1), 12.0, places=4)
         self.assertAlmostEqual(
             board_quality(f2), 0.40 * (4 / 8) + 0.60 * (18.0 / 22.5), places=5
         )
         self.assertAlmostEqual(board_quality(f_combo), 1.0, places=5)
-        self.assertAlmostEqual(active_bond_layers(f2), 60.0, places=5)
+        self.assertAlmostEqual(active_bond_layers(f2), 60.0, places=4)
+        self.assertAlmostEqual(active_bond_layers(f_combo), 450.0, places=3)
 
         # Round 1 has 16 spam steps; Round 2 has 4 normal steps; died in Round 2.
         hist = [(f1, 0, -1.0, 0.0, 1)] * 16 + [(f2, 0, -1.0, 0.0, 2)] * 4
@@ -356,6 +369,153 @@ class BalanceTests(unittest.TestCase):
             (c / "manifest.json").write_text(json.dumps(manifest))
             with self.assertRaisesRegex(ValueError, "mixed simulation inputs"):
                 build(a, 100, 43, extra=[b, c])
+
+
+class AblationTests(unittest.TestCase):
+    def test_compare_separates_assault_entry_unlock_and_hidden_clear(self):
+        games = [
+            dict(rounds_passed=r, assault_cleared=r >= 14, hidden_reached=entered,
+                 hidden_cleared=r == 15, timeouts=0, shop_levels={}, actions={})
+            for r, entered in [(12, False), (13, False), (14, False), (14, True), (15, True)]
+        ]
+        self.assertEqual(metrics(games)[:5], (5, 4, 3, 2, 1))
+        del games[0]["hidden_reached"]
+        self.assertEqual(metrics(games)[:5], (5, 4, 3, "-", 1))
+
+    @staticmethod
+    def frame(tile=None, direction=1):
+        obs = np.zeros(1, dtype=TACTICAL_DTYPE)
+        o = obs[0]
+        u = 0 if tile is None else 10
+        o["unit_ids"][u] = min(PLAIN_CHESS)
+        o["unit_mask"][u] = 1
+        row = o["unit_tokens"][u]
+        row[4] = 1
+        o["primary_mask"][[37 + u, 63]] = 1
+        o["place_tile_mask"][u, :7] = 1
+        if tile is None:
+            row[1] = 1
+        else:
+            row[2] = 1
+            row[10] = tile / 8
+            row[11 + direction] = 1
+            o["global_vec"][19] = 1 / 8
+            o["tile_tokens"][tile, 21] = 1
+            o["primary_mask"][55] = 1
+        return obs.view(np.uint8).flatten()
+
+    def test_loop_exact_facing_and_bench_slot(self):
+        tracker = PrepTracker(mask_loops=True)
+        f = tracker.mask_frame(self.frame(2), 1)
+        tracker.record(f, 1, encode_action(55))
+        bench = tracker.mask_frame(self.frame(), 1)
+        self.assertEqual(tracker.blocked, (encode_action(37, 2, 1),))
+        tracker.record(bench, 1, encode_action(37, 2, 3))
+        tracker.mask_frame(self.frame(2, 3), 1)
+        self.assertIn(encode_action(55), tracker.blocked)
+        self.assertIn(encode_action(47, 2, 1), tracker.blocked)
+        tracker.mask_frame(self.frame(2, 3), 2)
+        self.assertFalse(tracker.blocked)
+
+    def test_detours_only_reachable_unoccupied_destinations(self):
+        tracker = PrepTracker(mask_detours=True)
+        f = tracker.mask_frame(self.frame(), 2)
+        f.view(TACTICAL_DTYPE)[0]["place_tile_mask"][0, 5] = 0
+        tracker.record(f, 2, encode_action(37, 2, 1))
+        after = tracker.mask_frame(self.frame(2), 2)
+        self.assertIn(encode_action(47, 3, 3), tracker.blocked)
+        self.assertIn(encode_action(47, 2, 2), tracker.blocked)
+        self.assertNotIn(encode_action(47, 5), tracker.blocked)
+        self.assertNotIn(encode_action(55), tracker.blocked)
+        tracker.record(after, 2, encode_action(6))
+        tracker.mask_frame(self.frame(2), 2)
+        self.assertFalse(tracker.blocked)
+
+    def test_detour_preserves_swap_and_other_units(self):
+        def pair(tile):
+            frame = self.frame(tile)
+            obs = frame.view(TACTICAL_DTYPE)[0]
+            other = self.frame(4).view(TACTICAL_DTYPE)[0]
+            obs["unit_tokens"][11] = other["unit_tokens"][10]
+            obs["unit_ids"][11] = max(PLAIN_CHESS)
+            obs["unit_mask"][11] = 1
+            obs["global_vec"][19] = 2 / 8
+            obs["tile_tokens"][4, 21] = 1
+            obs["primary_mask"][48] = 1
+            obs["place_tile_mask"][11, :7] = 1
+            return frame
+
+        tracker = PrepTracker(mask_detours=True)
+        before = tracker.mask_frame(pair(1), 2)
+        tracker.record(before, 2, encode_action(47, 2, 1))
+        tracker.mask_frame(pair(2), 2)
+        self.assertIn(encode_action(47, 3, 1), tracker.blocked)
+        self.assertNotIn(encode_action(47, 4, 1), tracker.blocked)
+        self.assertNotIn(encode_action(48, 3, 1), tracker.blocked)
+
+    def test_audit_counts_without_changing_masks(self):
+        tracker = PrepTracker(audit_masks=True)
+        before = tracker.mask_frame(self.frame(), 1)
+        tracker.record(before, 1, encode_action(37, 2, 1))
+        after = tracker.mask_frame(self.frame(2), 1)
+        self.assertFalse(tracker.blocked)
+        tracker.record(after, 1, encode_action(55))
+        tracker.mask_frame(self.frame(), 2)
+        self.assertEqual(tracker.loop_actions, 1)
+
+    def test_deploy_retreat_after_intervening_event_or_side_effect(self):
+        for event in ("none", "shop", "equipment", "funds", "summon", "purchase"):
+            tracker = PrepTracker(mask_loops=True)
+            before = tracker.mask_frame(self.frame(), 1)
+            tracker.record(before, 1, encode_action(37, 3, 1))
+            after = self.frame(3)
+            obs = after.view(TACTICAL_DTYPE)[0]
+            if event == "shop":
+                obs["shop_ids"][0] = 3
+            if event == "equipment":
+                obs["unit_item_ids"][10, 0] = 22
+            if event == "funds":
+                obs["global_vec"][10] = 0.2
+            if event == "summon":
+                obs["unit_mask"][0] = 1
+                obs["unit_tokens"][0, 4] = 0.5
+            if event == "purchase":
+                tracker.record(tracker.mask_frame(after, 1), 1, encode_action(0))
+            tracker.mask_frame(after, 1)
+            self.assertEqual(encode_action(55) in tracker.blocked, event == "none", event)
+
+    def test_actor_caps_and_round_labels_preserve_gae(self):
+        macro = [encode_action(p) for p in (6, 0, 5, 7, 63, 64)]
+        micro = [encode_action(37, 4, 1), encode_action(54, 35, 3), encode_action(62)] * 8
+        self.assertFalse(is_micro(encode_action(36, 17)))
+        self.assertTrue(all(is_micro(a) for a in micro))
+        history = [(self.frame(), a, -1, 0.2, 1) for a in macro + micro]
+        history.append((self.frame(), micro[0], -1, 0.3, 2))
+        stats = dict(rounds_passed=1, assault_cleared=False)
+        base = episode_gae(history, stats)
+        split = episode_gae(history, stats, split_actor_weights=True, aux_heads=True)
+        self.assertEqual([r[4:7] for r in base], [r[4:7] for r in split])
+        self.assertAlmostEqual(sum(r.actor_weight for r in base[:-1]), 8)
+        self.assertAlmostEqual(sum(r.actor_weight for r in split[:6]), 6)
+        self.assertAlmostEqual(sum(r.actor_weight for r in split[6:-1]), 4)
+        self.assertAlmostEqual(sum(r.aux_weight for r in split[:-1]), 1)
+        self.assertEqual(split[-1].actor_weight, 1)
+        self.assertEqual(split[-1].aux_weight, 1)
+        self.assertTrue(all(r.aux is None for r in base))
+
+    def test_auxiliary_targets_mask_missing_and_hidden(self):
+        stats = dict(rounds_passed=15, assault_cleared=True,
+                     boss_fights={"assault": {"progress": 1}, "hidden": {"progress": 0.1}})
+        battle = {8: dict(kill_ratio=0.7, lp_loss=3)}
+        self.assertEqual(auxiliary_targets(8, stats, battle), (0.7, 0.1, 0.5, 1, 1))
+        targets = torch.tensor([auxiliary_targets(r, stats, battle) for r in (7, 8, 15)])
+        pred = torch.zeros_like(targets, requires_grad=True)
+        loss = auxiliary_loss(pred, targets, torch.ones(3))
+        self.assertTrue(torch.isfinite(loss))
+        loss.backward()
+        self.assertEqual(pred.grad[0, :2].abs().sum(), 0)
+        self.assertEqual(pred.grad[2].abs().sum(), 0)
+        self.assertTrue((pred.grad[1] != 0).all())
 
 
 class PolicyTests(unittest.TestCase):
@@ -484,7 +644,7 @@ class PolicyTests(unittest.TestCase):
         hidden = set(vis["hidden_columns"]["global_vec"]) | {29}
         self.assertTrue(set(PHASE_COLS).isdisjoint(hidden))
         self.assertEqual(len(PHASE_COLS), len(set(PHASE_COLS)))
-        for col in (12, 32, 33, 34):
+        for col in (12, 32, 33, 34, 54):
             self.assertIn(col, PHASE_COLS)
 
         x1 = {k: v.clone() for k, v in self.x.items()}
@@ -568,6 +728,108 @@ class PolicyTests(unittest.TestCase):
         self.assertIsNone(
             fixed_band_action(obs.view(np.uint8).flatten(), catalog_id("band", "band_transfer"))
         )
+
+    def test_plan_a_visible_encoding_and_hidden_invariants(self):
+        from ash_sim.ai_env import StrongholdEnv
+
+        vis = json.loads(
+            (
+                Path(__file__).resolve().parents[1]
+                / "gym/src/ash_core/tactical_visibility.json"
+            ).read_text("utf8")
+        )
+        with StrongholdEnv("solo", command_actions=False) as env:
+            obs, _ = env.reset(seed=20261220)
+            frame = env.unwrapped._frame.copy()
+            forced = fixed_band_action(frame, catalog_id("band", "band_transfer"))
+            self.assertIsNotNone(forced)
+            obs, _, done, truncated, info = env.step(forced)
+            self.assertFalse(done or truncated)
+            self.assertTrue(info["exec_ok"])
+            rec = env.unwrapped._frame.view(TACTICAL_DTYPE)[0]
+
+            # Public match-start info: banned bonds, special enemy types, assault boss ID.
+            self.assertGreater(rec["bond_tokens"][:, 7].sum(), 0.0)
+            self.assertEqual(int(round(float(rec["global_vec"][36:44].sum()))), 2)
+            self.assertGreaterEqual(int(rec["global_ids"][1]), 2)
+            # Shop pool remaining populated for visible slots.
+            shop_m = rec["shop_mask"].astype(bool)
+            self.assertTrue(shop_m.any())
+            self.assertTrue((rec["shop_tokens"][shop_m, 23] > 0.0).all())
+            # Wave counts and gate coordinates populated (not collapsed to 1 / 0).
+            wave_m = rec["wave_mask"].astype(bool)
+            self.assertTrue(wave_m.any())
+            self.assertGreater(float(rec["global_vec"][44] * 40.0), float(wave_m.sum()))
+            self.assertTrue((rec["wave_tokens"][wave_m, 14] > 0.0).all())
+            self.assertTrue((rec["wave_tokens"][wave_m, 15] > 0.0).all())
+            # Static ground route populated on tile_tokens[14, 16, 18].
+            self.assertTrue((rec["tile_tokens"][:, 14] > 0.0).any())
+            self.assertTrue((rec["tile_tokens"][:, 16] > 0.0).any())
+            self.assertTrue((rec["tile_tokens"][:, 18] > 0.0).any())
+            # Hidden columns remain strictly zero (no wave.spawns timing/bounty or cmd/teammate leak).
+            for name, cols in vis["hidden_columns"].items():
+                if cols:
+                    self.assertEqual(float(np.abs(rec[name][..., cols]).max()), 0.0, name)
+            self.assertEqual(int(rec["global_ids"][3]), 0)
+
+    def test_mask_replay_and_aux_only_warmup(self):
+        device = torch.device("cpu")
+        net = Policy(width=24, layers=1, heads=3, aux_heads=True)
+        net.load_weights(self.model.state_dict())
+        self.model.load_weights(net.state_dict())
+        bad = dict(self.model.state_dict())
+        del bad["types.weight"]
+        with self.assertRaises(RuntimeError):
+            net.load_weights(bad)
+        raw = self.raw.view(np.uint8).reshape(3, -1)
+        # The middle row has a single option, which must survive the fallback.
+        blocked = [(encode_action(5),), (encode_action(63),), (encode_action(54, 35, 1),)]
+        x = policy_inputs(raw, device, blocked)
+        with torch.no_grad():
+            result = net(x)
+            for a, b in zip(result, self.model(x)):
+                self.assertTrue(torch.equal(a, b))
+            joint, _, values, legal, _ = result
+        self.assertFalse(legal[0, encode_action(5)])
+        self.assertTrue(legal[1, encode_action(63)])
+        self.assertFalse(legal[2, encode_action(54, 35, 1)])
+        self.assertTrue(legal[2, encode_action(54, 35, 2)])
+        actions = [encode_action(p) for p in (63, 63, 56)]
+        records = [
+            Sample(raw[i], a, joint[i, a].item(), values[i].item(), 0.5, float(i),
+                   blocked=blocked[i], actor_weight=0.25 + i, aux=(1, 0, 0.5, 0, 0), aux_weight=1)
+            for i, a in enumerate(actions)
+        ]
+        before = {k: p.detach().clone() for k, p in net.named_parameters()}
+        metrics = update(net, device, torch.optim.AdamW(net.parameters(), lr=1e-3),
+                         records, 3, epochs=1, critic_only=True, aux_coef=0.1)
+        self.assertGreater(metrics["aux_loss"], 0)
+        self.assertAlmostEqual(metrics["kl"], 0, places=5)
+        for k, p in net.named_parameters():
+            if k.startswith("value.aux."):
+                self.assertFalse(torch.equal(p, before[k]), k)
+            elif not k.startswith("value."):
+                self.assertTrue(torch.equal(p, before[k]), k)
+
+    def test_actor_weights_do_not_change_critic_entropy_or_kl(self):
+        raw = self.raw.view(np.uint8).reshape(3, -1)
+        with torch.no_grad():
+            joint, _, values, _, _ = self.model(self.x)
+        actions = [encode_action(p) for p in (63, 63, 56)]
+        records = [
+            Sample(raw[i], a, joint[i, a].item(), values[i].item(), i + 0.5, i - 1.0)
+            for i, a in enumerate(actions)
+        ]
+        ref = Policy(width=24, layers=1, heads=3)
+        def measure(samples):
+            return update(self.model, torch.device("cpu"),
+                          torch.optim.SGD(self.model.parameters(), lr=0),
+                          samples, 3, epochs=1, ref_model=ref, ref_kl_coef=0.01)
+        base = measure(records)
+        split = measure([r._replace(actor_weight=0.1 if i == 2 else 1)
+                         for i, r in enumerate(records)])
+        for name in ("ev", "value", "kl", "ref_kl", "entropy_type", "entropy_cond"):
+            self.assertAlmostEqual(base[name], split[name], places=5, msg=name)
 
     def test_weighted_ppo_update_and_ref_kl(self):
         dev = torch.device("cpu")
@@ -690,6 +952,58 @@ class PolicyTests(unittest.TestCase):
             self.raw.view(np.uint8).reshape(3, -1), torch.device("cpu")
         )
 
+    def test_temperature_scales_both_levels_after_soft_cap(self):
+        types = torch.tensor([[0., 3., 99.]], requires_grad=True)
+        flat = torch.tensor([[1., 12., 5., 20.]], requires_grad=True)
+        groups = torch.tensor([[0, 0, 1, 2]])
+        legal = torch.tensor([[True, True, True, False]])
+        base, kinds = distribution(types, flat, legal, groups, soft_cap=2.)
+        joint, cold = distribution(types, flat, legal, groups, soft_cap=2., temperature=0.65)
+        # The singleton action's type probability must not depend on the size
+        # or entropy of the other type. A single softmax(joint / T) fails here.
+        torch.testing.assert_close(cold.exp(), (kinds / 0.65).softmax(1))
+        torch.testing.assert_close(joint[:, :2].softmax(1), (base[:, :2] / 0.65).softmax(1))
+        torch.testing.assert_close(joint[:, 2], cold[:, 1])
+        torch.testing.assert_close(joint.exp().sum(1), torch.ones(1))
+        self.assertEqual(joint.exp()[0, 3].item(), 0.)
+        (-joint[0, 0]).backward()
+        for logits in (types, flat):
+            self.assertTrue(torch.isfinite(logits.grad).all())
+        for temp in (0., -1., float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                distribution(types, flat, legal, groups, temperature=temp)
+
+    def test_temperature_rollout_replay_and_reference(self):
+        dev = torch.device("cpu")
+        self.raw["global_vec"][:, 6] = 1
+        env = self._env_from_obs(self.raw[0:1])
+        env.reset = lambda seed: (None, {"round": 1})
+        info = dict(exec_ok=True, prep_timed_out=False, rounds_passed=0,
+                    assault_cleared=False, hidden_reached=False, hidden_cleared=False,
+                    hidden_kill_s=None)
+        env.step = lambda a: (None, 0., True, False, info)
+        ref = Policy(width=24, layers=1, heads=3)
+        ref.load_state_dict(self.model.state_dict())
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            def collect(greedy):
+                records, _ = play(self.model, dev, [env], [11], pool, greedy=greedy,
+                                  fixed_band=None, policy_temperature=0.65)
+                return records[0]
+            sample, greedy = collect(False), collect(True)
+        x = policy_inputs(np.stack([sample.frame]), dev, [sample.blocked])
+        with torch.no_grad():
+            default, kinds, _, _, groups = self.model(x)
+            cold = self.model(x, temperature=0.65)[0]
+        self.assertFalse(torch.allclose(cold.exp(), default.exp()))
+        self.assertAlmostEqual(sample.old, cold[0, sample.action].item(), places=5)
+        self.assertEqual(greedy.action, self.model.greedy(default, kinds, groups).item())
+        self.assertAlmostEqual(greedy.old, default[0, greedy.action].item(), places=5)
+        metrics = update(self.model, dev, torch.optim.SGD(self.model.parameters(), lr=0),
+                         [sample], 1, epochs=1, ref_model=ref, ref_kl_coef=0.04,
+                         policy_temperature=0.65)
+        self.assertAlmostEqual(metrics["kl"], 0., places=6)
+        self.assertAlmostEqual(metrics["ref_kl"], 0., places=6)
+
     def test_flat_alignment_and_gradient(self):
         logp, kind, _, mask, groups = self.model(self.x)
         self.assertEqual(logp.shape, (3, NUM_ACTIONS))
@@ -750,6 +1064,137 @@ class PolicyTests(unittest.TestCase):
         weighted = imitation_loss(logp[2:], action, field, kind[2:], torch.tensor([4]))
         self.assertAlmostEqual(
             (exact - weighted).item(), -0.75 * kind[2, 9].item(), places=5
+        )
+
+    def test_distribution_gradient_and_soft_cap_stability(self):
+        # Test both uncapped (verifying clamp_min bug fix) and default centered soft_cap.
+        for cap in (0.0, LOGIT_SOFT_CAP):
+            types = torch.tensor(
+                [[0.5, -0.5], [1.0, 0.0], [1001.0, 1000.0]],
+                dtype=torch.float32,
+                requires_grad=True,
+            )
+            logits = torch.tensor(
+                [
+                    [5.0, -3.0, 1.0, 2.0],       # grp 0: 1 legal; grp 1: empty
+                    [50.0, 0.0, 100.0, 0.0],     # grp 0 & 1: huge gap (sums == 1.0)
+                    [1001.0, 1000.0, -500.0, -501.0],  # huge constant offsets
+                ],
+                dtype=torch.float32,
+                requires_grad=True,
+            )
+            legal = torch.tensor(
+                [
+                    [True, False, False, False],
+                    [True, True, True, True],
+                    [True, True, True, True],
+                ]
+            )
+            groups = torch.tensor([[0, 0, 1, 1]]).expand(3, 4)
+            joint, kind = distribution(types, logits, legal, groups, soft_cap=cap)
+            self.assertTrue(torch.isfinite(joint[legal]).all())
+            self.assertTrue(torch.allclose(joint.exp().sum(1), torch.ones(3), atol=1e-5))
+            if cap > 0:
+                # Centered soft-cap bounds conditional spread to <= 2*cap (+ log K).
+                cond = joint - kind.gather(1, groups)
+                self.assertGreater(cond[legal].min().item(), -(2.0 * cap + 5.0))
+            loss = -(joint[0, 0] + joint[1, 0] + joint[1, 2] + joint[2, 0] + joint[2, 3])
+            loss.backward()
+            self.assertTrue(torch.isfinite(logits.grad).all())
+            self.assertTrue(torch.isfinite(types.grad).all())
+            # 1-legal-action group must have exact 0 gradient (no clamp_min phantom grad).
+            self.assertEqual(logits.grad[0, 0].item(), 0.0)
+            # Confident winners (sums == 1.0) must NOT receive -1.0 phantom gradient.
+            self.assertAlmostEqual(logits.grad[1, 0].item(), 0.0, places=5)
+            self.assertAlmostEqual(logits.grad[1, 2].item(), 0.0, places=5)
+            # Shift-invariance: gradients within every group must sum to 0.
+            self.assertAlmostEqual(logits.grad[2, :2].sum().item(), 0.0, places=5)
+            self.assertAlmostEqual(logits.grad[2, 2:].sum().item(), 0.0, places=5)
+
+        # Verify exact shift invariance under centered soft-cap (adding +600 leaves outputs unchanged).
+        t0 = torch.tensor([[0.2, -0.3]])
+        l0 = torch.tensor([[1.2, 0.4, -0.8, 0.1]])
+        l_shifted = torch.tensor([[601.2, 600.4, 599.2, 600.1]])
+        legal = torch.ones(1, 4, dtype=torch.bool)
+        groups = torch.tensor([[0, 0, 1, 1]])
+        j0, k0 = distribution(t0, l0, legal, groups, soft_cap=LOGIT_SOFT_CAP)
+        j1, k1 = distribution(t0 + 500.0, l_shifted, legal, groups, soft_cap=LOGIT_SOFT_CAP)
+        self.assertTrue(torch.allclose(j0, j1, atol=1e-4))
+        self.assertTrue(torch.allclose(k0, k1, atol=1e-4))
+
+    def test_fp32_heads_and_bilinear_qk_norm(self):
+        for head in self.model.single.values():
+            self.assertIsNone(head.bias)
+        with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+            joint, kind, value, _, _ = self.model(self.x)
+        self.assertEqual(joint.dtype, torch.float32)
+        self.assertEqual(kind.dtype, torch.float32)
+        self.assertEqual(value.dtype, torch.float32)
+
+        # Scaling bilinear projection weights + biases uniformly must leave RMSNorm dot products invariant.
+        with torch.no_grad():
+            j_before, _, _, _, _ = self.model(self.x)
+            for layer in (self.model.equip, self.model.wearer, self.model.mover, self.model.tile_dir):
+                layer.weight.mul_(10.0)
+                layer.bias.mul_(10.0)
+            j_after, _, _, _, _ = self.model(self.x)
+        self.assertTrue(torch.allclose(j_before, j_after, atol=1e-4))
+
+    def test_ppo_pre_step_kl_stop_and_kl_lr_brake(self):
+        dev = torch.device("cpu")
+        self.raw["global_vec"][:, 6] = 1.0
+        self.x = unpack_tactical_binary_batch(
+            self.raw.view(np.uint8).reshape(3, -1), dev
+        )
+        raw = self.raw.view(np.uint8).reshape(3, -1)
+        with torch.no_grad():
+            joint, _, vals, _, _ = self.model(self.x)
+        acts = [encode_action(63), encode_action(63), encode_action(56)]
+        # Build 6 samples (3 minibatches of size 2); make the 3rd minibatch have a huge
+        # old-logp mismatch so it trips hard KL stop at j=2 BEFORE optimizer.step().
+        records = []
+        for idx in range(6):
+            r_i = idx % 3
+            a = acts[r_i]
+            old_lp = joint[r_i, a].item()
+            records.append(Sample(raw[r_i], a, old_lp, vals[r_i].item(), 1.0, 0.5))
+
+        opt = torch.optim.SGD(self.model.parameters(), lr=0.05)
+        # Normal run with generous target_kl runs all 3 minibatches x 2 epochs = 6 steps.
+        m_full = update(self.model, dev, opt, records, batch_size=2, epochs=2, target_kl=10.0)
+        self.assertEqual(m_full["opt_steps"], 6)
+        self.assertAlmostEqual(m_full["effective_epochs"], 2.0, places=4)
+        self.assertEqual(m_full["early_stop_reason"], "none")
+
+        # Now use a tiny target_kl so j=2 (or ep=1) trips pre-step hard KL stop cleanly.
+        with torch.no_grad():
+            joint2, _, vals2, _, _ = self.model(self.x)
+        records2 = [
+            Sample(raw[i % 3], acts[i % 3], joint2[i % 3, acts[i % 3]].item(), vals2[i % 3].item(), 1.0, float(i - 2.5))
+            for i in range(6)
+        ]
+        # Force big lr so after j=0,1 update, j=2 has approx_kl > 4 * 1e-6 and is skipped.
+        opt_hot = torch.optim.SGD(self.model.parameters(), lr=0.5)
+        m_stop = update(self.model, dev, opt_hot, records2, batch_size=2, epochs=2, target_kl=1e-6)
+        self.assertLess(m_stop["opt_steps"], 6)
+        self.assertEqual(m_stop["early_stop_reason"], "minibatch_kl")
+        self.assertGreater(m_stop["kl_max"], 4e-6)
+
+        # Verify SpireNet-style KL-driven LR brake transitions & bounds.
+        self.assertAlmostEqual(
+            adjust_kl_lr_mult(1.0, {"early_stop_reason": "minibatch_kl", "kl": 0.01}, 0.015), 0.75
+        )
+        self.assertAlmostEqual(
+            adjust_kl_lr_mult(1.0, {"early_stop_reason": "epoch_kl", "kl": 0.016}, 0.015), 0.90
+        )
+        self.assertAlmostEqual(
+            adjust_kl_lr_mult(1.0, {"early_stop_reason": "none", "kl": 0.004}, 0.015), 1.05
+        )
+        self.assertAlmostEqual(
+            adjust_kl_lr_mult(0.22, {"early_stop_reason": "minibatch_kl", "kl": 0.1}, 0.015, min_mult=0.2), 0.2
+        )
+        self.assertAlmostEqual(
+            adjust_kl_lr_mult(1.48, {"early_stop_reason": "none", "kl": 0.001}, 0.015, max_mult=1.5), 1.5
         )
 
 

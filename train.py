@@ -5,18 +5,28 @@ import copy
 import hashlib
 import json
 import os
+import shutil
 from collections import Counter
 from concurrent.futures import ALL_COMPLETED, FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 import torch
-from ash_core.tactical_schema import TACTICAL_DTYPE, unpack_tactical_binary_batch
+import yaml
+from ash_core.tactical_schema import (
+    LAYER_SYMLOG_SCALE,
+    TACTICAL_DTYPE,
+    TACTICAL_PLACE_BASE,
+    TACTICAL_READY,
+    unpack_tactical_binary_batch,
+)
 from ash_sim.ai_env import StrongholdEnv, decode_action, encode_action
 from torch.nn import functional as F
 
 from ws20.catalog import catalog_id
+from ws20.config import resolve_config
 from ws20.model import Policy, hierarchical_entropy
 from ws20.tracker import PrepTracker
 
@@ -25,6 +35,7 @@ def fingerprint():
     root = Path(__file__).resolve().parents[1]
     files = [
         Path(__file__),
+        root / "ws20/config.py",
         root / "ws20/catalog.py",
         root / "ws20/model.py",
         root / "ws20/tracker.py",
@@ -76,12 +87,13 @@ def board_quality(frame):
 
 
 def active_bond_layers(frame):
-    """Sum of layers across currently activated bonds from public bond_tokens."""
+    """Sum of layers across currently activated bonds from public bond_tokens (exact symexp)."""
     obs = frame.view(TACTICAL_DTYPE)[0]
     active = (obs["bond_mask"] > 0) & (obs["bond_tokens"][:, 10] > 0.5)
     if not active.any():
         return 0.0
-    return float((obs["bond_tokens"][active, 3] * 60.0).sum())
+    raw = np.maximum(0.0, obs["bond_tokens"][active, 3])
+    return float(np.expm1(raw * LAYER_SYMLOG_SCALE).sum())
 
 
 def round_potential(frame, board_coef=0.12, layer_coef=0.08):
@@ -148,39 +160,6 @@ def fixed_band_action(frame, band_id):
     raise RuntimeError(f"Fixed band id {band_id} unavailable in BAND_DRAFT")
 
 
-def load_handoff_pool(data_dirs, handoff_round, workers=16):
-    """Load no-command winning demonstrations for endgame curriculum handoff at `handoff_round`."""
-    tasks = []
-    for folder in data_dirs:
-        manifest = json.loads((folder / "manifest.json").read_text("utf8"))
-        for seed in manifest["seeds"]:
-            path = folder / f"{seed}.json"
-            if path.is_file():
-                tasks.append((int(seed), path))
-
-    def _read_one(pair):
-        seed, path = pair
-        meta = json.loads(path.read_text("utf8"))
-        if not meta.get("stats", {}).get("assault_cleared"):
-            return None
-        hist = meta.get("history") or []
-        if any(
-            d.get("label") in ("command", "commandChoice")
-            or int(d.get("action", -1)) == 31
-            for d in hist
-        ):
-            return None
-        prefix = [int(d["action"]) for d in hist if int(d["r"]) < handoff_round]
-        if prefix and any(int(d["r"]) >= handoff_round for d in hist):
-            return (seed, prefix)
-        return None
-
-    if workers > 1 and len(tasks) > 32:
-        with ThreadPoolExecutor(max_workers=min(workers, len(tasks))) as pool:
-            return [r for r in pool.map(_read_one, tasks) if r is not None]
-    return [r for t in tasks if (r := _read_one(t)) is not None]
-
-
 def remaining(round_no, stats, timed_out=(), timeout_cost=0.0):
     passed = min(14, stats["rounds_passed"])
     return (
@@ -190,6 +169,64 @@ def remaining(round_no, stats, timed_out=(), timeout_cost=0.0):
     )
 
 
+class Sample(NamedTuple):
+    frame: np.ndarray
+    action: int
+    old: float
+    value: float
+    target: float
+    advantage: float
+    weight: float = 1.0
+    blocked: tuple = ()
+    actor_weight: float | None = None
+    aux: tuple | None = None
+    aux_weight: float = 0.0
+
+
+def policy_inputs(frames, device, blocked):
+    x = unpack_tactical_binary_batch(frames, device)
+    indices = [(i, action) for i, row in enumerate(blocked) for action in row]
+    if indices:
+        x["blocked"] = torch.tensor(indices, dtype=torch.long, device=device).T
+    return x
+
+
+def is_micro(action):
+    primary, _, _ = decode_action(action)
+    return TACTICAL_PLACE_BASE <= primary < TACTICAL_READY
+
+
+def auxiliary_targets(rr, stats, battle_stats):
+    """Missing outcomes stay masked. R15 cannot provide an R14 training target."""
+    missing = float("nan")
+    if not 1 <= rr <= ASSAULT_ROUND:
+        return (missing,) * 5
+    battle = battle_stats.get(rr) or {}
+    passed = min(ASSAULT_ROUND, int(stats["rounds_passed"]))
+    boss = ((stats.get("boss_fights") or {}).get("assault") or {}).get("progress")
+    if boss is None:
+        boss = stats.get("boss_pool_progress")
+    return (
+        float(battle["kill_ratio"]) if battle.get("kill_ratio") is not None else missing,
+        max(0.0, float(battle["lp_loss"])) / 30 if battle.get("lp_loss") is not None else missing,
+        max(0, passed - rr + 1) / ASSAULT_ROUND,
+        float(np.clip(boss, 0, 1)) if boss is not None else missing,
+        float(stats["assault_cleared"]),
+    )
+
+
+def auxiliary_loss(predictions, targets, weights):
+    valid = torch.isfinite(targets)
+    y = targets.masked_fill(~valid, 0.0)
+    pred = predictions.float()
+    losses = torch.cat((
+        F.smooth_l1_loss(pred[:, :4], y[:, :4], reduction="none"),
+        F.binary_cross_entropy_with_logits(pred[:, 4:], y[:, 4:], reduction="none"),
+    ), dim=1)
+    w = valid.float() * weights[:, None]
+    return ((losses * w).sum(0) / w.sum(0).clamp_min(1e-8)).mean()
+
+
 def episode_gae(
     history,
     stats,
@@ -197,6 +234,7 @@ def episode_gae(
     *,
     round_frames=None,
     battle_stats=None,
+    blocked=None,
     timeout_cost=0.01,
     gamma=1.0,
     lam_prep=0.998,
@@ -213,6 +251,10 @@ def episode_gae(
     board_potential_coef=0.12,
     layer_potential_coef=0.08,
     round_weight_cap=8.0,
+    split_actor_weights=False,
+    macro_weight_cap=8.0,
+    micro_weight_cap=4.0,
+    aux_heads=False,
 ):
     """Combat-quality convex round rewards + R14/R15 hierarchical boss rewards + dual-lambda GAE."""
     n = len(history)
@@ -293,6 +335,11 @@ def episode_gae(
                 rewards[t] += hidden_boss_weight * h_prog
 
     round_counts = Counter(int(row[4]) for row in history)
+    if split_actor_weights:
+        micro = [is_micro(row[1]) for row in history]
+        counts = Counter((row[4], flag) for row, flag in zip(history, micro))
+    if aux_heads:
+        labels = {r: auxiliary_targets(r, stats, bstats) for r in round_counts}
     gae = 0.0
     out = [None] * n
     for t in range(n - 1, -1, -1):
@@ -307,43 +354,23 @@ def episode_gae(
             if round_weight_cap > 0
             else 1.0
         )
-        out[t] = (frame, action, old, val, gae + val, gae, weight)
+        actor_weight = weight
+        if split_actor_weights:
+            cap = micro_weight_cap if micro[t] else macro_weight_cap
+            actor_weight = min(1.0, cap / counts[r_t, micro[t]]) if cap > 0 else 1.0
+        out[t] = Sample(
+            frame, action, old, val, gae + val, gae, weight,
+            blocked=blocked[t] if blocked is not None else (),
+            actor_weight=actor_weight,
+            aux=labels[r_t] if aux_heads else None,
+            aux_weight=1.0 / round_counts[r_t] if aux_heads else 0.0,
+        )
     return out
 
 
 def reset_env(task):
-    game, spec = task
-    if isinstance(spec, dict) and spec.get("prefix"):
-        seed = int(spec["seed"])
-        target_round = int(spec["handoff_round"])
-        obs, info = game.reset(seed=seed)
-        tracker = PrepTracker()
-        prev_r_frame = None
-        ok = True
-        for act in spec["prefix"]:
-            if not obs["action_mask"][act]:
-                ok = False
-                break
-            r = max(1, int(info["round"]))
-            frame = game.unwrapped._frame.copy()
-            if r < target_round and frame.view(TACTICAL_DTYPE)[0]["global_vec"][6] > 0.5:
-                prev_r_frame = (r, frame)
-            tracker.record(frame, r, act)
-            obs, _, done, truncated, info = game.step(act)
-            if done or truncated or not info["exec_ok"]:
-                ok = False
-                break
-        if ok and int(info["round"]) == target_round:
-            init_rframes = (
-                {prev_r_frame[0]: prev_r_frame[1]} if prev_r_frame is not None else {}
-            )
-            return info, tracker, init_rframes, True
-        # Clean fallback if a prefix cannot replay under command_actions=False.
-        _, info = game.reset(seed=seed)
-        return info, PrepTracker(), {}, False
-    seed = int(spec["seed"]) if isinstance(spec, dict) else int(spec)
-    _, info = game.reset(seed=seed)
-    return info, PrepTracker(), {}, False
+    game, seed = task
+    return game.reset(seed=int(seed))[1]
 
 
 def step(pair):
@@ -393,7 +420,16 @@ def play(
     board_potential_coef=0.12,
     layer_potential_coef=0.08,
     round_weight_cap=8.0,
-    fixed_band=None,
+    fixed_band="band_transfer",
+    *,
+    split_actor_weights=False,
+    macro_weight_cap=8.0,
+    micro_weight_cap=4.0,
+    aux_heads=False,
+    mask_loops=False,
+    mask_detours=False,
+    audit_masks=False,
+    policy_temperature=1.0,
 ):
     """Non-blocking micro-batched rollout with continuous worker auto-reset."""
     # Policy has dropout=0 and no BatchNorm; stay in train() so TransformerEncoderLayer
@@ -403,29 +439,28 @@ def play(
     n_slots = min(len(games), n_games)
     bf16 = bool(use_bf16 and device.type == "cuda")
     fixed_band_id = catalog_id("band", fixed_band) if fixed_band else 0
+    # Greedy dev scores and deployment always use the original distribution.
+    policy_kwargs = {} if greedy or policy_temperature == 1.0 else {"temperature": policy_temperature}
 
     slot_ep = [None] * n_slots
     slot_info = [None] * n_slots
-    slot_tracker = [PrepTracker() for _ in range(n_slots)]
+    slot_tracker = [None] * n_slots
     slot_history = [[] for _ in range(n_slots)]
     slot_round_frames = [{} for _ in range(n_slots)]
     slot_battle_stats = [{} for _ in range(n_slots)]
-    slot_handoff = [False] * n_slots
+    slot_blocked = [None] * n_slots
     slot_counts = [Counter() for _ in range(n_slots)]
     slot_prev = [None] * n_slots
     slot_repeated = [0] * n_slots
     slot_clocks = [set() for _ in range(n_slots)]
     slot_steps = [0] * n_slots
     slot_pending = [None] * n_slots
+    slot_hp = [None] * n_slots
 
     ep_stats = [None] * n_games
     ep_records = [None] * n_games
     in_flight = {}
     next_ep = 0
-
-    def ep_seed_of(ep_idx):
-        spec = seeds[ep_idx]
-        return int(spec["seed"]) if isinstance(spec, dict) else int(spec)
 
     def launch_reset(slot):
         nonlocal next_ep
@@ -453,14 +488,17 @@ def play(
         ready_slots = []
         for (kind, slot, ep_idx), res in completed:
             if kind == "reset":
-                info, tracker, init_rframes, used_handoff = res
+                info = res
                 slot_ep[slot] = ep_idx
                 slot_info[slot] = info
-                slot_tracker[slot] = tracker
+                slot_hp[slot] = None
+                slot_tracker[slot] = PrepTracker(
+                    mask_loops=mask_loops, mask_detours=mask_detours, audit_masks=audit_masks
+                )
                 slot_history[slot] = []
-                slot_round_frames[slot] = dict(init_rframes)
+                slot_round_frames[slot] = {}
                 slot_battle_stats[slot] = {}
-                slot_handoff[slot] = used_handoff
+                slot_blocked[slot] = []
                 slot_counts[slot] = Counter()
                 slot_prev[slot] = None
                 slot_repeated[slot] = 0
@@ -476,6 +514,10 @@ def play(
             if info["prep_timed_out"]:
                 slot_clocks[slot].add(r)
             if r <= MAX_ROUND and frame.view(TACTICAL_DTYPE)[0]["global_vec"][6] > 0.5:
+                if r == 1 and slot_hp[slot] is None:
+                    slot_hp[slot] = round(float(frame.view(TACTICAL_DTYPE)[0]["global_vec"][16]) * 45)
+                    if fixed_band == "band_transfer" and slot_hp[slot] != 25:
+                        raise RuntimeError("band_transfer must start with 25 HP")
                 slot_round_frames[slot][r] = frame
             if info.get("last_battle_round") is not None:
                 br = int(info["last_battle_round"])
@@ -490,11 +532,16 @@ def play(
             slot_prev[slot] = (r, action)
             slot_tracker[slot].record(frame, r, action)
             if not forced and count > 1 and r <= MAX_ROUND:
+                slot_blocked[slot].append(slot_tracker[slot].blocked)
                 slot_history[slot].append((frame, action, old, value, r))
             slot_info[slot] = info
             slot_steps[slot] += 1
 
             if done:
+                if fixed_band == "band_transfer" and slot_hp[slot] != 25:
+                    raise RuntimeError("Missing 25 HP opening")
+                if fixed_band and info["band_id"] != fixed_band:
+                    raise RuntimeError(f"Expected {fixed_band}, got {info['band_id']}")
                 final_r_frame = (
                     slot_round_frames[slot][max(slot_round_frames[slot])]
                     if slot_round_frames[slot]
@@ -503,8 +550,14 @@ def play(
                 last_g = final_r_frame.view(TACTICAL_DTYPE)[0]["global_vec"]
                 bvals = list(slot_battle_stats[slot].values())
                 ep_stats[ep_idx] = dict(
-                    seed=ep_seed_of(ep_idx),
-                    handoff=slot_handoff[slot],
+                    seed=int(seeds[ep_idx]),
+                    start_hp=slot_hp[slot],
+                    loop_actions=slot_tracker[slot].loop_actions if slot_tracker[slot].history else None,
+                    detour_actions=slot_tracker[slot].detour_actions if slot_tracker[slot].history else None,
+                    shop_levels={
+                        rr: round(float(f.view(TACTICAL_DTYPE)[0]["global_vec"][11]) * 6)
+                        for rr, f in slot_round_frames[slot].items() if rr in (5, 8)
+                    },
                     timeouts=len(slot_clocks[slot]),
                     actions=slot_counts[slot],
                     repeats=slot_repeated[slot],
@@ -538,6 +591,7 @@ def play(
                     slot_clocks[slot],
                     round_frames=slot_round_frames[slot],
                     battle_stats=slot_battle_stats[slot],
+                    blocked=slot_blocked[slot],
                     timeout_cost=timeout_cost,
                     gamma=gamma,
                     lam_prep=lam_prep,
@@ -554,11 +608,15 @@ def play(
                     board_potential_coef=board_potential_coef,
                     layer_potential_coef=layer_potential_coef,
                     round_weight_cap=round_weight_cap,
+                    split_actor_weights=split_actor_weights,
+                    macro_weight_cap=macro_weight_cap,
+                    micro_weight_cap=micro_weight_cap,
+                    aux_heads=aux_heads,
                 )
                 launch_reset(slot)
             else:
                 if slot_steps[slot] >= 4096:
-                    raise RuntimeError(f"decision limit: {[ep_seed_of(ep_idx)]}")
+                    raise RuntimeError(f"decision limit: {[int(seeds[ep_idx])]}")
                 ready_slots.append(slot)
 
         if not ready_slots:
@@ -583,10 +641,9 @@ def play(
             continue
 
         frames = policy_frames(games, model_slots, slot_info, slot_tracker)
+        x = policy_inputs(frames, device, [slot_tracker[i].blocked for i in model_slots])
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=bf16):
-            joint, kind, values, mask, groups = model(
-                unpack_tactical_binary_batch(frames, device)
-            )
+            joint, kind, values, mask, groups = model(x, **policy_kwargs)
         if not mask.any(1).all():
             raise RuntimeError("No autonomous Gym action available")
         actions = (
@@ -625,18 +682,28 @@ def update(
     ref_model=None,
     ref_kl_coef=0.0,
     ref_kl_mode="joint",
+    aux_coef=0.0,
+    policy_temperature=1.0,
 ):
     model.train()
     if ref_model is not None:
         ref_model.train()
     bf16 = bool(use_bf16 and device.type == "cuda")
-    if len(records[0]) == 7:
-        frames, actions, old, values, returns, advantages, weights = zip(*records)
-        w_all = torch.tensor(weights, device=device, dtype=torch.float32)
-    else:
-        frames, actions, old, values, returns, advantages = zip(*records)
-        w_all = torch.ones(len(records), device=device, dtype=torch.float32)
+    records = [r if isinstance(r, Sample) else Sample(*r) for r in records]
+    (frames, actions, old, values, returns, advantages, weights,
+     blocked, actor_weights, aux, aux_weights) = zip(*records)
+    if aux_coef > 0:
+        if any(row is None for row in aux):
+            raise ValueError("auxiliary targets missing from rollout")
+        targets = torch.tensor(aux, device=device, dtype=torch.float32)
+        aux_w = torch.tensor(aux_weights, device=device, dtype=torch.float32)
+    w_all = torch.tensor(weights, device=device, dtype=torch.float32)
     w_all = w_all / w_all.mean().clamp_min(1e-8)
+    actor_w = torch.tensor(
+        [w if aw is None else aw for w, aw in zip(weights, actor_weights)],
+        device=device, dtype=torch.float32,
+    )
+    actor_w = actor_w / actor_w.mean().clamp_min(1e-8)
     raw = np.stack(frames)
     actions = torch.tensor(actions, device=device)
     old, values, returns, adv = [
@@ -650,8 +717,10 @@ def update(
     err_mean = (w_all * err).sum() / w_sum
     var_err = ((w_all * (err - err_mean).square()).sum() / w_sum).item()
     ev = 1.0 - var_err / var_y if var_y > 1e-8 else 0.0
-    adv_mean = (w_all * adv).sum() / w_sum
-    adv_std = ((w_all * (adv - adv_mean).square()).sum() / w_sum).sqrt().clamp_min(1e-4)
+    actor_sum = actor_w.sum().clamp_min(1e-8)
+    adv_mean = (actor_w * adv).sum() / actor_sum
+    adv_var = (actor_w * (adv - adv_mean).square()).sum() / actor_sum
+    adv_std = adv_var.sqrt().clamp_min(1e-4)
     adv = (adv - adv_mean) / adv_std
 
     value_params = set(model.value.parameters())
@@ -661,22 +730,31 @@ def update(
                 p.requires_grad_(False)
 
     metrics = []
+    step_kls = []
+    observed_kls = []
     ratio_atol = 5e-2 if bf16 else 1e-3
     epochs_ran = 0
     stop_early = False
+    stop_reason = "none"
+    minibatches_per_epoch = max(1, (len(records) + batch_size - 1) // batch_size)
     try:
         for ep in range(epochs):
             batches = torch.randperm(len(records)).split(batch_size)
             ep_kls = []
             for j, ids in enumerate(batches):
-                x = unpack_tactical_binary_batch(raw[ids.numpy()], device)
+                x = policy_inputs(raw[ids.numpy()], device, [blocked[i] for i in ids.tolist()])
                 ids = ids.to(device)
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=bf16):
-                    logp, kind, value, legal, groups = model(x)
+                    if aux_coef > 0:
+                        logp, kind, value, legal, groups, predictions = model(
+                            x, return_aux=True, temperature=policy_temperature
+                        )
+                    else:
+                        logp, kind, value, legal, groups = model(x, temperature=policy_temperature)
                 if not legal.gather(1, actions[ids, None]).all():
                     raise RuntimeError("recorded action illegal in update mask")
                 chosen = logp.gather(1, actions[ids, None])[:, 0]
-                log_ratio = chosen - old[ids]
+                log_ratio = (chosen - old[ids]).clamp(-20.0, 20.0)
                 ratio = log_ratio.exp()
                 if (
                     ep == 0
@@ -688,6 +766,19 @@ def update(
                 wb = w_all[ids]
                 wb_sum = wb.sum().clamp_min(1e-8)
                 approx_kl = (wb * ((ratio - 1.0) - log_ratio)).sum() / wb_sum
+                kl_val = float(approx_kl.item())
+                observed_kls.append(kl_val)
+                # Hard KL stop BEFORE backward/step so an anomalous minibatch never
+                # corrupts parameters before aborting the rollout update.
+                if (
+                    not critic_only
+                    and target_kl > 0
+                    and (ep > 0 or j >= 2)
+                    and kl_val > 4.0 * target_kl
+                ):
+                    stop_early = True
+                    stop_reason = "minibatch_kl"
+                    break
                 clipfrac = (wb * ((ratio - 1.0).abs() > 0.2).float()).sum() / wb_sum
                 # Huber / SmoothL1 critic loss prevents occasional win spikes from slamming shared trunk.
                 critic_el = F.smooth_l1_loss(
@@ -698,10 +789,17 @@ def update(
                     logp, kind, legal, groups, weights=wb
                 )
                 ref_kl = value.new_zeros((), dtype=torch.float32)
+                ref_kl_type = 0.0
+                ref_kl_buy = 0.0
+                ref_kl_choice = 0.0
+                ref_kl_move = 0.0
                 if not critic_only and ref_model is not None and ref_kl_coef > 0:
                     with torch.no_grad():
                         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=bf16):
-                            logp_ref, kind_ref, _, _, _ = ref_model(x)
+                            logp_ref, kind_ref, _, _, _ = ref_model(x, temperature=policy_temperature)
+                    present = (
+                        torch.zeros_like(kind).scatter_add_(1, groups, legal.float()) > 0
+                    )
                     if ref_kl_mode == "joint":
                         p_ref = logp_ref.exp() * legal
                         kl_row = (
@@ -712,12 +810,9 @@ def update(
                             )
                         ).sum(1)
                     else:
-                        present = (
-                            torch.zeros_like(kind).scatter_add_(1, groups, legal.float()) > 0
-                        )
-                        p_ref = kind_ref.exp() * present
+                        p_ref_kind = kind_ref.exp() * present
                         kl_row = (
-                            p_ref
+                            p_ref_kind
                             * (
                                 kind_ref.masked_fill(~present, 0.0)
                                 - kind.masked_fill(~present, 0.0)
@@ -729,6 +824,29 @@ def update(
                     wp_sum = wp.sum()
                     if wp_sum.item() > 0:
                         ref_kl = (wp * kl_row).sum() / wp_sum
+                        with torch.no_grad():
+                            p_k_ref = kind_ref.exp() * present
+                            kl_t_row = (
+                                p_k_ref
+                                * (
+                                    kind_ref.masked_fill(~present, 0.0)
+                                    - kind.masked_fill(~present, 0.0)
+                                )
+                            ).sum(1)
+                            ref_kl_type = float(((wp * kl_t_row).sum() / wp_sum).item())
+                            p_j_ref = logp_ref.exp() * legal
+                            cond_diff = (
+                                (logp_ref - kind_ref.gather(1, groups))
+                                - (logp - kind.gather(1, groups))
+                            ).masked_fill(~legal, 0.0)
+                            kl_c_grp = torch.zeros_like(kind).scatter_add_(
+                                1, groups, p_j_ref * cond_diff
+                            )
+                            ref_kl_buy = float(((wp * kl_c_grp[:, 0]).sum() / wp_sum).item())
+                            ref_kl_choice = float(((wp * kl_c_grp[:, 12]).sum() / wp_sum).item())
+                            ref_kl_move = float(
+                                ((wp * (kl_c_grp[:, 8] + kl_c_grp[:, 9])).sum() / wp_sum).item()
+                            )
 
                 if critic_only:
                     policy = torch.zeros_like(critic)
@@ -744,7 +862,8 @@ def update(
                             torch.maximum(surr, dual_clip * advantage),
                             surr,
                         )
-                    policy = -(wb * surr).sum() / wb_sum
+                    wa = actor_w[ids]
+                    policy = -(wa * surr).sum() / wa.sum().clamp_min(1e-8)
                     loss = (
                         policy
                         + 0.5 * critic
@@ -752,61 +871,92 @@ def update(
                         - ent_cond_coef * ent_cond
                         + ref_kl_coef * ref_kl
                     )
+                aux_loss = critic.new_zeros(())
+                if aux_coef > 0:
+                    aux_loss = auxiliary_loss(predictions, targets[ids], aux_w[ids])
+                    loss = loss + aux_coef * aux_loss
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 params = model.value.parameters() if critic_only else model.parameters()
                 torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True)
                 optimizer.step()
-                ep_kls.append(approx_kl.item())
+                ep_kls.append(kl_val)
+                step_kls.append(kl_val)
                 metrics.append(
                     [
                         policy.item(),
                         critic.item(),
                         ent_type.item(),
                         ent_cond.item(),
-                        approx_kl.item(),
+                        kl_val,
                         clipfrac.item(),
                         ref_kl.item(),
+                        aux_loss.item(),
+                        ref_kl_type,
+                        ref_kl_buy,
+                        ref_kl_choice,
+                        ref_kl_move,
                     ]
                 )
-                if (
-                    not critic_only
-                    and target_kl > 0
-                    and j >= 2
-                    and approx_kl.item() > 4.0 * target_kl
-                ):
-                    stop_early = True
-                    break
-            epochs_ran = ep + 1
-            if stop_early or (
-                not critic_only and target_kl > 0 and float(np.mean(ep_kls)) > target_kl
-            ):
+            if ep_kls:
+                epochs_ran = ep + 1
+            if stop_early:
+                break
+            if not critic_only and target_kl > 0 and ep_kls and float(np.mean(ep_kls)) > target_kl:
+                stop_reason = "epoch_kl"
                 break
     finally:
         if critic_only:
             for p in model.parameters():
                 p.requires_grad_(True)
 
-    mean_m = np.mean(metrics, axis=0).tolist()
+    metric_names = (
+        "policy",
+        "value",
+        "entropy_type",
+        "entropy_cond",
+        "kl",
+        "clipfrac",
+        "ref_kl",
+        "aux_loss",
+        "ref_kl_type",
+        "ref_kl_buy",
+        "ref_kl_choice",
+        "ref_kl_move",
+    )
+    mean_m = (
+        np.mean(metrics, axis=0).tolist()
+        if metrics
+        else [0.0] * len(metric_names)
+    )
+    opt_steps = len(metrics)
     return {
-        **dict(
-            zip(
-                (
-                    "policy",
-                    "value",
-                    "entropy_type",
-                    "entropy_cond",
-                    "kl",
-                    "clipfrac",
-                    "ref_kl",
-                ),
-                mean_m,
-            )
-        ),
+        **dict(zip(metric_names, mean_m)),
         "ev": ev,
         "epochs": epochs_ran,
+        "opt_steps": opt_steps,
+        "minibatches_per_epoch": minibatches_per_epoch,
+        "effective_epochs": round(opt_steps / max(1, minibatches_per_epoch), 4),
+        "kl_p95": float(np.percentile(step_kls, 95)) if step_kls else 0.0,
+        "kl_max": float(max(observed_kls)) if observed_kls else 0.0,
+        "early_stop_reason": stop_reason,
         "critic_only": critic_only,
     }
+
+
+def adjust_kl_lr_mult(lr_mult, metrics, target_kl, min_mult=0.2, max_mult=1.5):
+    """SpireNet-style KL-driven learning-rate brake."""
+    if target_kl <= 0:
+        return lr_mult
+    reason = metrics.get("early_stop_reason", "none")
+    kl = float(metrics.get("kl", 0.0))
+    if reason == "minibatch_kl" or kl > 1.5 * target_kl:
+        return max(min_mult, lr_mult * 0.75)
+    if reason == "epoch_kl" or kl > 1.15 * target_kl:
+        return max(min_mult, lr_mult * 0.90)
+    if reason == "none" and kl < 0.5 * target_kl:
+        return min(max_mult, lr_mult * 1.05)
+    return lr_mult
 
 
 def _update_ema(ema_model, model, decay):
@@ -879,8 +1029,10 @@ def _summarize_eval(eval_res, batch_no, use_ema, speed_ref_s=120.0):
     )
 
 
-def main():
-    p = argparse.ArgumentParser()
+def argument_parser():
+    p = argparse.ArgumentParser(allow_abbrev=False)
+    p.add_argument("--config", type=Path, help="training YAML or a run's resolved config.yaml")
+    p.add_argument("--experiment", help="named override in the YAML experiments mapping")
     p.add_argument("--output", type=Path, required=True)
     init = p.add_mutually_exclusive_group()
     init.add_argument("--init", type=Path, help="weights only, no teacher or dataset")
@@ -903,6 +1055,14 @@ def main():
     p.add_argument("--min-lr-ratio", type=float, default=1.0)
     p.add_argument("--epochs", type=int, default=3)
     p.add_argument("--target-kl", type=float, default=0.025)
+    p.add_argument(
+        "--kl-lr-brake",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="SpireNet-style KL-driven adaptive actor LR multiplier",
+    )
+    p.add_argument("--kl-lr-min-mult", type=float, default=0.2)
+    p.add_argument("--kl-lr-max-mult", type=float, default=1.5)
     p.add_argument("--dual-clip", type=float, default=3.0)
     p.add_argument("--critic-warmup", type=int, default=5)
     p.add_argument(
@@ -912,6 +1072,10 @@ def main():
         help="linear actor+trunk LR warmup batches after critic-warmup",
     )
     p.add_argument("--seed-repeats", type=int, default=2)
+    p.add_argument(
+        "--policy-temperature", type=float, default=1.0,
+        help="temperature for both action levels in PPO sampling, replay and reference KL",
+    )
     p.add_argument("--lam-prep", type=float, default=0.998)
     p.add_argument("--lam-round", type=float, default=0.96)
     p.add_argument("--win-bonus", type=float, default=1.5)
@@ -926,10 +1090,23 @@ def main():
     p.add_argument("--shaping-scale-final", type=float, default=0.0)
     p.add_argument("--board-potential-coef", type=float, default=0.12)
     p.add_argument("--layer-potential-coef", type=float, default=0.08)
+    p.add_argument("--split-actor-weights", action=argparse.BooleanOptionalAction, default=False,
+                   help="separate per-round macro and micro caps for PPO actor only")
+    p.add_argument("--macro-weight-cap", type=float, default=8.0)
+    p.add_argument("--micro-weight-cap", type=float, default=4.0)
+    p.add_argument("--aux-heads", action=argparse.BooleanOptionalAction, default=False, help="battle, growth and assault supervision")
+    p.add_argument("--aux-coef", type=float, default=0.1, help="weight of the mean over five labels")
+    p.add_argument("--audit-masks", action=argparse.BooleanOptionalAction, default=False,
+                   help="also count executed loops and detours with both masks off")
+    p.add_argument("--mask-loops", action=argparse.BooleanOptionalAction, default=None,
+                   help="block returns to earlier equivalent layouts")
+    p.add_argument("--mask-detours", action=argparse.BooleanOptionalAction, default=None,
+                   help="block consecutive moves reachable in one action")
     p.add_argument("--round-weight-cap", type=float, default=8.0)
     p.add_argument(
         "--fixed-band",
-        default="",
+        default="band_transfer",
+        choices=("band_transfer",),
         help="lock BAND_DRAFT to a specific band_id (e.g. band_transfer for 25-HP vanilla blank)",
     )
     p.add_argument("--ref-kl", type=float, default=0.0, help="initial KL anchor weight to --init")
@@ -940,14 +1117,6 @@ def main():
         default="joint",
         help="anchor full joint action distribution or macro action types only",
     )
-    p.add_argument(
-        "--handoff-data",
-        type=Path,
-        nargs="+",
-        help="demo shard directories for endgame handoff curriculum",
-    )
-    p.add_argument("--handoff-round", type=int, default=12)
-    p.add_argument("--handoff-prob", type=float, default=0.0)
     p.add_argument("--ema-decay", type=float, default=0.98)
     p.add_argument("--eval-every", type=int, default=0)
     p.add_argument("--eval-games", type=int, default=32)
@@ -957,67 +1126,61 @@ def main():
     p.add_argument("--ent-type-final", type=float)
     p.add_argument("--ent-cond", type=float, default=0.0008)
     p.add_argument("--ent-cond-final", type=float)
-    p.add_argument("--bf16", action="store_true", help="enable BF16 autocast on CUDA")
-    p.add_argument("--max-batches", type=int, default=1, help="additional collections")
+    p.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=False, help="enable BF16 autocast on CUDA")
+    p.add_argument("--save-every", type=int, default=0, help="keep numbered checkpoints (0 disables)")
+    p.add_argument("--max-batches", type=int, help="additional collections, default: remaining schedule")
     p.add_argument(
         "--schedule-batches",
         type=int,
         default=0,
-        help="total batch horizon for annealing schedules (0 = start + max-batches)",
+        help="total training budget (default: --max-batches or 1 on a new run)",
     )
-    a = p.parse_args()
-    ent_type_final = a.ent_type if a.ent_type_final is None else a.ent_type_final
-    ent_cond_final = a.ent_cond if a.ent_cond_final is None else a.ent_cond_final
-    fixed_band = a.fixed_band.strip() or None
+    return p
+
+
+def main(argv=None):
+    p = argument_parser()
+    args = p.parse_args(argv)
+    ckpt = args.output / "last.pt"
+    source = ckpt if args.resume else (args.init or args.eval)
+    state = torch.load(source, map_location="cpu", weights_only=True) if source else None
+    a, config = resolve_config(p, argv, args, state)
+    sig = fingerprint()
+    if a.resume and sig != state["fingerprint"]:
+        p.error("training code, Gym or loadout fingerprint changed")
+    ent_type_final = a.ent_type_final
+    ent_cond_final = a.ent_cond_final
+    fixed_band = a.fixed_band
     if (
-        not np.isfinite(a.timeout_cost)
+        any(isinstance(v, float) and not np.isfinite(v) for v in config.values())
         or a.timeout_cost < 0
-        or not np.isfinite(a.ent_type)
         or a.ent_type < 0
-        or not np.isfinite(ent_type_final)
         or ent_type_final < 0
-        or not np.isfinite(a.ent_cond)
         or a.ent_cond < 0
-        or not np.isfinite(ent_cond_final)
         or ent_cond_final < 0
-        or not np.isfinite(a.lr)
         or a.lr <= 0
-        or not np.isfinite(a.critic_lr)
         or a.critic_lr < 0
         or not (0.0 < a.min_lr_ratio <= 1.0)
-        or not np.isfinite(a.target_kl)
         or a.target_kl < 0
-        or not np.isfinite(a.dual_clip)
+        or a.policy_temperature <= 0
+        or not (0.0 < a.kl_lr_min_mult <= 1.0 <= a.kl_lr_max_mult)
         or (a.dual_clip != 0.0 and a.dual_clip <= 1.2)
         or not (0.0 <= a.lam_prep <= 1.0 and 0.0 <= a.lam_round <= 1.0)
         or not (0.0 <= a.ema_decay < 1.0)
-        or not np.isfinite(a.round_clear_total)
         or a.round_clear_total < 0
-        or not np.isfinite(a.lp_loss_coef)
         or a.lp_loss_coef < 0
-        or not np.isfinite(a.shaping_scale)
         or a.shaping_scale < 0
-        or not np.isfinite(a.shaping_scale_final)
         or a.shaping_scale_final < 0
-        or not np.isfinite(a.board_potential_coef)
         or a.board_potential_coef < 0
-        or not np.isfinite(a.layer_potential_coef)
         or a.layer_potential_coef < 0
-        or not np.isfinite(a.round_weight_cap)
         or a.round_weight_cap < 0
-        or not np.isfinite(a.ref_kl)
+        or min(a.macro_weight_cap, a.micro_weight_cap, a.aux_coef) < 0
         or a.ref_kl < 0
-        or not np.isfinite(a.ref_kl_final)
         or a.ref_kl_final < 0
-        or not np.isfinite(a.hidden_win_bonus)
         or a.hidden_win_bonus < 0
-        or not np.isfinite(a.hidden_boss_weight)
         or a.hidden_boss_weight < 0
-        or not np.isfinite(a.hidden_speed_weight)
         or a.hidden_speed_weight < 0
-        or not np.isfinite(a.hidden_speed_ref_s)
         or a.hidden_speed_ref_s <= 0
-        or not (0.0 <= a.handoff_prob <= 1.0)
     ):
         p.error("invalid float hyperparameter")
     if min(a.envs, a.games, a.batch_size, a.max_batches, a.epochs, a.seed_repeats) < 1:
@@ -1025,46 +1188,26 @@ def main():
     if (
         a.critic_warmup < 0
         or a.actor_warmup < 0
+        or a.save_every < 0
         or a.eval_every < 0
         or a.eval_games < 1
         or a.schedule_batches < 0
     ):
         p.error("invalid warmup, schedule, or eval settings")
-    if not (2 <= a.handoff_round <= MAX_ROUND):
-        p.error("--handoff-round must be in 2..15")
-    if a.handoff_prob > 0 and not a.handoff_data:
-        p.error("--handoff-prob > 0 requires --handoff-data")
     if (a.ref_kl > 0 or a.ref_kl_final > 0) and not (a.init or a.resume):
         p.error("--ref-kl requires --init or --resume")
     if not a.eval and a.games % a.seed_repeats != 0:
         p.error("--games must be divisible by --seed-repeats")
 
-    handoff_pool = []
-    if not a.eval and a.handoff_prob > 0 and a.handoff_data:
-        handoff_pool = load_handoff_pool(a.handoff_data, a.handoff_round)
-        if not handoff_pool:
-            p.error("no valid no-command winning demos found for --handoff-data")
-        print(
-            json.dumps(
-                {
-                    "handoff_pool": len(handoff_pool),
-                    "handoff_round": a.handoff_round,
-                    "handoff_prob": a.handoff_prob,
-                }
-            ),
-            flush=True,
-        )
-
     a.output.mkdir(parents=True, exist_ok=True)
-    ckpt = a.output / "last.pt"
     if not a.resume and any(a.output.iterdir()):
         p.error("use a fresh output directory")
     torch.manual_seed(a.seed)
     device = torch.device(a.device)
-    model = Policy().to(device)
+    model = Policy(aux_heads=a.aux_heads).to(device)
     ema_model = copy.deepcopy(model) if a.ema_decay > 0 else None
     ref_model = None
-    critic_lr = a.critic_lr if a.critic_lr > 0 else a.lr
+    critic_lr = a.critic_lr
     val_param_set = set(model.value.parameters())
     actor_params = [p for p in model.parameters() if p not in val_param_set]
     critic_params = list(model.value.parameters())
@@ -1075,75 +1218,53 @@ def main():
         ]
     )
     start = 0
-    schedule_total = a.schedule_batches or a.max_batches
+    schedule_total = a.schedule_batches
     best_eval = (-1, -1, -1.0, -1.0, -1.0, -1, -1.0)
-    sig = fingerprint()
+    best_r15_eval = (-1, -1.0, -1, -1, -1.0, -1.0, -1, -1.0)
+    lr_mult = 1.0
     origin = "random"
-    if a.resume or a.init or a.eval:
-        source = ckpt if a.resume else (a.init or a.eval)
-        state = torch.load(source, map_location="cpu", weights_only=True)
-        weights_key = "ema_model" if (a.eval and a.use_ema and "ema_model" in state) else "model"
-        model.load_state_dict(state[weights_key])
-        if ema_model is not None:
-            ema_model.load_state_dict(state.get("ema_model", state["model"]))
+    weights_key = "ema_model" if (a.eval and a.use_ema and "ema_model" in state) else "model"
+    if source:
+        ema_weights = state["ema_model"] if a.resume else state.get("ema_model", state["model"])
+        for net, weights in ((model, state[weights_key]), (ema_model, ema_weights)):
+            if net is not None:
+                if a.resume:
+                    net.load_state_dict(weights)
+                else:
+                    net.load_weights(weights)
         if a.ref_kl > 0 or a.ref_kl_final > 0:
             ref_model = Policy().to(device)
-            ref_model.load_state_dict(state.get("ref_model", state["model"]))
+            ref_model.load_weights(state["ref_model"] if a.resume else state["model"])
             ref_model.requires_grad_(False)
-        origin = hashlib.sha256(source.read_bytes()).hexdigest()
-        if a.resume:
-            if (
-                sig != state["fingerprint"]
-                or a.games != state["games"]
-                or a.seed != state["seed"]
-                or a.timeout_cost != state["timeout_cost"]
-                or a.ent_type != state.get("ent_type", 0.01)
-                or ent_type_final != state.get("ent_type_final", state.get("ent_type", 0.01))
-                or a.ent_cond != state.get("ent_cond", 0.003)
-                or ent_cond_final != state.get("ent_cond_final", state.get("ent_cond", 0.003))
-                or a.seed_repeats != state.get("seed_repeats", 1)
-                or a.lam_prep != state.get("lam_prep", 0.998)
-                or a.lam_round != state.get("lam_round", 0.96)
-                or a.win_bonus != state.get("win_bonus", 1.5)
-                or a.boss_weight != state.get("boss_weight", 0.8)
-                or a.hidden_win_bonus != state.get("hidden_win_bonus", 1.5)
-                or a.hidden_boss_weight != state.get("hidden_boss_weight", 0.8)
-                or a.hidden_speed_weight != state.get("hidden_speed_weight", 0.5)
-                or a.hidden_speed_ref_s != state.get("hidden_speed_ref_s", 120.0)
-                or a.round_clear_total != state.get("round_clear_total", 0.5)
-                or a.lp_loss_coef != state.get("lp_loss_coef", 0.06)
-                or a.shaping_scale != state.get("shaping_scale", 1.0)
-                or a.shaping_scale_final != state.get("shaping_scale_final", 0.0)
-                or a.board_potential_coef != state.get("board_potential_coef", 0.12)
-                or a.layer_potential_coef != state.get("layer_potential_coef", 0.08)
-                or a.round_weight_cap != state.get("round_weight_cap", 8.0)
-                or (fixed_band or "") != state.get("fixed_band", "")
-                or a.ref_kl != state.get("ref_kl", 0.0)
-                or a.ref_kl_final != state.get("ref_kl_final", 0.0)
-                or a.ref_kl_mode != state.get("ref_kl_mode", "kind")
-                or critic_lr != state.get("critic_lr", a.lr)
-                or a.actor_warmup != state.get("actor_warmup", 0)
-            ):
-                raise RuntimeError("changed training inputs")
+        if not a.resume:
+            origin = hashlib.sha256(source.read_bytes()).hexdigest()
+        else:
             start, origin = state["completed"], state["origin"]
-            schedule_total = (
-                a.schedule_batches
-                or state.get("schedule_batches")
-                or (start + a.max_batches)
-            )
-            saved_best = tuple(state.get("best_eval", (-1, -1, -1.0, -1.0, -1.0, -1, -1.0)))
-            best_eval = (
-                saved_best
-                if len(saved_best) == 7
-                else (-1, -1, -1.0, -1.0, -1.0, -1, -1.0)
-            )
+            best_eval = tuple(state["best_eval"])
+            if "best_r15_eval" in state:
+                best_r15_eval = tuple(state["best_r15_eval"])
+            lr_mult = float(state.get("lr_mult", 1.0))
             optimizer.load_state_dict(state["optimizer"])
             torch.set_rng_state(state["rng"])
             if device.type == "cuda":
                 torch.cuda.set_rng_state(state["cuda_rng"], device)
+    masks = {
+        k: bool(state.get(k, False)) if a.eval and getattr(a, k) is None else bool(getattr(a, k))
+        for k in ("mask_loops", "mask_detours")
+    }
+    rollout_options = dict(
+        **masks, split_actor_weights=a.split_actor_weights, macro_weight_cap=a.macro_weight_cap,
+        micro_weight_cap=a.micro_weight_cap, aux_heads=a.aux_heads,
+    )
+    experiment = dict(**rollout_options, aux_coef=a.aux_coef)
     unique_per_batch = a.games if a.eval else (a.games // a.seed_repeats)
     if (start + a.max_batches) * unique_per_batch > 100_000_000:
         p.error("seed partition exhausted")
+    if not a.eval:
+        if not a.resume:
+            (a.output / "config.yaml").write_text(yaml.safe_dump(config), encoding="utf8")
+        print(json.dumps(dict(output=str(a.output), start=start, batches=a.max_batches,
+                              origin=origin, fingerprint=sig, training_config=config)), flush=True)
     with ExitStack() as stack:
         max_workers = max(a.envs, 1)
         games = [
@@ -1163,6 +1284,7 @@ def main():
             cur_ent_cond = a.ent_cond + frac * (ent_cond_final - a.ent_cond)
             decay = 1.0 - frac * (1.0 - a.min_lr_ratio)
             if critic_only:
+                actor_step = -1
                 cur_lr = 0.0
                 cur_critic_lr = critic_lr
             else:
@@ -1172,34 +1294,18 @@ def main():
                     if a.actor_warmup > 0
                     else 1.0
                 )
-                cur_lr = a.lr * decay * warm
+                cur_lr = a.lr * decay * warm * lr_mult
                 cur_critic_lr = critic_lr * decay
 
             offset = 400_000_000 if a.eval else 300_000_000
-            n_handoff_unique = (
-                int(round(unique_per_batch * a.handoff_prob))
-                if handoff_pool and not a.eval
-                else 0
-            )
-            n_nat_unique = unique_per_batch - n_handoff_unique
-            base_specs = [
+            base_seeds = [
                 offset + (a.seed + 15485863 * (iteration * unique_per_batch + i)) % 100_000_000
-                for i in range(n_nat_unique)
+                for i in range(unique_per_batch)
             ]
-            for h_i in range(n_handoff_unique):
-                idx = (iteration * max(1, n_handoff_unique) + h_i) % len(handoff_pool)
-                h_seed, h_prefix = handoff_pool[idx]
-                base_specs.append(
-                    {
-                        "seed": h_seed,
-                        "prefix": h_prefix,
-                        "handoff_round": a.handoff_round,
-                    }
-                )
             seeds = (
-                base_specs
+                base_seeds
                 if a.eval or a.seed_repeats == 1
-                else [s for s in base_specs for _ in range(a.seed_repeats)]
+                else [s for s in base_seeds for _ in range(a.seed_repeats)]
             )
             trajectories, results = play(
                 model,
@@ -1225,6 +1331,9 @@ def main():
                 layer_potential_coef=a.layer_potential_coef,
                 round_weight_cap=a.round_weight_cap,
                 fixed_band=fixed_band,
+                audit_masks=a.audit_masks,
+                policy_temperature=a.policy_temperature,
+                **rollout_options,
             )
             optimizer.param_groups[0]["lr"] = cur_lr
             optimizer.param_groups[1]["lr"] = cur_critic_lr
@@ -1247,8 +1356,14 @@ def main():
                     ref_model=ref_model,
                     ref_kl_coef=cur_ref_kl,
                     ref_kl_mode=a.ref_kl_mode,
+                    aux_coef=a.aux_coef if a.aux_heads else 0.0,
+                    policy_temperature=a.policy_temperature,
                 )
             )
+            if not a.eval and a.kl_lr_brake and not critic_only and actor_step >= a.actor_warmup:
+                lr_mult = adjust_kl_lr_mult(
+                    lr_mult, metrics, a.target_kl, a.kl_lr_min_mult, a.kl_lr_max_mult
+                )
             if not a.eval and ema_model is not None:
                 if critic_only:
                     ema_model.load_state_dict(model.state_dict())
@@ -1257,13 +1372,21 @@ def main():
             report = dict(
                 batch=iteration + 1,
                 greedy=bool(a.eval),
+                policy_temperature=1.0 if a.eval else a.policy_temperature,
+                use_ema=bool(a.eval and weights_key == "ema_model"),
+                bf16=bool(a.bf16 and device.type == "cuda"),
                 samples=len(trajectories),
                 seed=a.seed,
                 origin=origin,
-                fixed_band=fixed_band or "",
+                fixed_band=fixed_band,
+                **experiment,
+                audit_masks=a.audit_masks,
+                macro_actor_weight=sum(t.actor_weight for t in trajectories if not is_micro(t.action)),
+                micro_actor_weight=sum(t.actor_weight for t in trajectories if is_micro(t.action)),
                 shaping_scale=round(cur_shaping, 4),
                 ref_kl_coef=round(cur_ref_kl, 5),
                 lr=round(cur_lr, 8),
+                lr_mult=round(lr_mult, 4),
                 critic_lr=round(cur_critic_lr, 8),
                 timeout_cost=a.timeout_cost,
                 seed_repeats=1 if a.eval else a.seed_repeats,
@@ -1286,8 +1409,6 @@ def main():
             ) / tot_acts
             upg_pct = sum(r["actions"].get(6, 0) for r in results) / tot_acts
             ref_pct = sum(r["actions"].get(5, 0) for r in results) / tot_acts
-            nat_res = [r for r in results if not r.get("handoff")]
-            ho_res = [r for r in results if r.get("handoff")]
             summary_row = {
                 **report,
                 "games": len(results),
@@ -1327,24 +1448,6 @@ def main():
                     float(np.mean([r.get("hidden_boss_progress", 0.0) for r in results])), 4
                 ),
             }
-            if ho_res:
-                summary_row["handoff_games"] = len(ho_res)
-                summary_row["handoff_passed"] = sum(
-                    r["assault_cleared"] for r in ho_res
-                )
-                summary_row["handoff_boss_prog"] = round(
-                    float(np.mean([r["boss_pool_progress"] for r in ho_res])), 3
-                )
-                if nat_res:
-                    summary_row["natural_passed"] = sum(
-                        r["assault_cleared"] for r in nat_res
-                    )
-                    summary_row["natural_r14"] = sum(
-                        r["rounds_passed"] >= 13 for r in nat_res
-                    )
-                    summary_row["natural_mean_rounds"] = round(
-                        float(np.mean([r["rounds_passed"] for r in nat_res])), 3
-                    )
             print(json.dumps(summary_row), flush=True)
             (a.output / f"batch-{iteration + 1:06d}.json").write_text(
                 json.dumps(report, allow_nan=False), encoding="utf8"
@@ -1365,6 +1468,8 @@ def main():
                         timeout_cost=0.0,
                         use_bf16=a.bf16,
                         fixed_band=fixed_band,
+                        audit_masks=a.audit_masks,
+                        **masks,
                     )
                     online_summary = _summarize_eval(
                         online_res, iteration + 1, False, a.hidden_speed_ref_s
@@ -1382,6 +1487,8 @@ def main():
                             timeout_cost=0.0,
                             use_bf16=a.bf16,
                             fixed_band=fixed_band,
+                            audit_masks=a.audit_masks,
+                            **masks,
                         )
                         ema_summary = _summarize_eval(
                             ema_res, iteration + 1, True, a.hidden_speed_ref_s
@@ -1396,6 +1503,7 @@ def main():
                         json.dumps(
                             {
                                 **sel_summary,
+                                **experiment,
                                 "games": sel_res,
                                 "online": online_summary,
                                 "online_games": online_res,
@@ -1424,11 +1532,40 @@ def main():
                                 "best_eval": list(best_eval),
                                 "origin": origin,
                                 "fingerprint": sig,
-                                "fixed_band": fixed_band or "",
+                                "training_config": config,
+                                **config,
                             },
                             btmp,
                         )
                         os.replace(btmp, a.output / "best.pt")
+
+                    cand_r15 = (
+                        sel_summary["hidden_passed"],
+                        sel_summary["hidden_speed_score"],
+                        sel_summary["passed"],
+                        sel_summary["hidden_reached"],
+                        sel_summary["mean_hidden_prog"],
+                        sel_summary["mean_boss_prog"],
+                        sel_summary["r14"],
+                        sel_summary["mean_rounds"],
+                    )
+                    if cand_r15 > best_r15_eval:
+                        best_r15_eval = cand_r15
+                        b15tmp = (a.output / "best_r15.pt").with_suffix(".tmp")
+                        torch.save(
+                            {
+                                "model": model.state_dict(),
+                                "ema_model": sel_net.state_dict(),
+                                "completed": iteration + 1,
+                                "best_r15_eval": list(best_r15_eval),
+                                "origin": origin,
+                                "fingerprint": sig,
+                                "training_config": config,
+                                **config,
+                            },
+                            b15tmp,
+                        )
+                        os.replace(b15tmp, a.output / "best_r15.pt")
 
                 tmp = ckpt.with_suffix(".tmp")
                 ckpt_payload = {
@@ -1438,39 +1575,13 @@ def main():
                     else model.state_dict(),
                     "optimizer": optimizer.state_dict(),
                     "completed": iteration + 1,
-                    "schedule_batches": schedule_total,
-                    "games": a.games,
-                    "seed_repeats": a.seed_repeats,
+                    "training_config": config,
+                    **config,  # Keep the previous flat keys for evaluation and analysis tools.
                     "best_eval": list(best_eval),
+                    "best_r15_eval": list(best_r15_eval),
+                    "lr_mult": lr_mult,
                     "origin": origin,
-                    "timeout_cost": a.timeout_cost,
-                    "lam_prep": a.lam_prep,
-                    "lam_round": a.lam_round,
-                    "win_bonus": a.win_bonus,
-                    "boss_weight": a.boss_weight,
-                    "hidden_win_bonus": a.hidden_win_bonus,
-                    "hidden_boss_weight": a.hidden_boss_weight,
-                    "hidden_speed_weight": a.hidden_speed_weight,
-                    "hidden_speed_ref_s": a.hidden_speed_ref_s,
-                    "round_clear_total": a.round_clear_total,
-                    "lp_loss_coef": a.lp_loss_coef,
-                    "shaping_scale": a.shaping_scale,
-                    "shaping_scale_final": a.shaping_scale_final,
-                    "board_potential_coef": a.board_potential_coef,
-                    "layer_potential_coef": a.layer_potential_coef,
-                    "round_weight_cap": a.round_weight_cap,
-                    "fixed_band": fixed_band or "",
-                    "ref_kl": a.ref_kl,
-                    "ref_kl_final": a.ref_kl_final,
-                    "ref_kl_mode": a.ref_kl_mode,
-                    "critic_lr": critic_lr,
-                    "actor_warmup": a.actor_warmup,
-                    "ent_type": a.ent_type,
-                    "ent_type_final": ent_type_final,
-                    "ent_cond": a.ent_cond,
-                    "ent_cond_final": ent_cond_final,
                     "fingerprint": sig,
-                    "seed": a.seed,
                     "rng": torch.get_rng_state(),
                     "cuda_rng": torch.cuda.get_rng_state(device)
                     if device.type == "cuda"
@@ -1479,6 +1590,10 @@ def main():
                 if ref_model is not None:
                     ckpt_payload["ref_model"] = ref_model.state_dict()
                 torch.save(ckpt_payload, tmp)
+                if a.save_every and (iteration + 1) % a.save_every == 0:
+                    snapshot = a.output / f"checkpoint-{iteration + 1:06d}.pt"
+                    shutil.copyfile(tmp, snapshot.with_suffix(".tmp"))
+                    os.replace(snapshot.with_suffix(".tmp"), snapshot)
                 os.replace(tmp, ckpt)
 
 

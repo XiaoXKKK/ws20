@@ -1,0 +1,49 @@
+# 运行时通过 --init 和 --output 指定初始权重和各组独立的输出目录。
+common:
+  fixed_band: band_transfer
+  seed: 20261219
+  games: 128
+  seed_repeats: 2
+  envs: 24
+  schedule_batches: 120
+  save_every: 50
+  eval_every: 10
+  eval_games: 32
+  ema_decay: 0.98
+  bf16: false
+
+  batch_size: 256
+  epochs: 3
+  critic_warmup: 10
+  actor_warmup: 5
+  lr: 0.000015
+  critic_lr: 0.0003
+  min_lr_ratio: 0.2
+  target_kl: 0.015
+  dual_clip: 3.0
+  ref_kl: 0.04
+  ref_kl_final: 0.005
+  ref_kl_mode: joint
+  ent_type: 0.0015
+  ent_type_final: 0.0005
+  ent_cond: 0.0008
+  ent_cond_final: 0.0003
+  shaping_scale: 1.0
+  shaping_scale_final: 0.1
+  round_weight_cap: 8.0
+
+  audit_masks: true
+  mask_loops: false
+  mask_detours: false
+  split_actor_weights: false
+  macro_weight_cap: 8.0
+  micro_weight_cap: 4.0
+  aux_heads: false
+  aux_coef: 0.1
+
+experiments:
+  A0: {}
+  A1:
+    split_actor_weights: true
+  A2:
+    aux_heads: true

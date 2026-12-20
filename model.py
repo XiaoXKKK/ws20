@@ -2,6 +2,8 @@
 and SpireNet-style per-type projection heads.
 """
 
+import math
+
 import torch
 from ash_core import tactical_schema as tac
 from ash_sim.ai_env import NUM_ACTIONS
@@ -49,10 +51,11 @@ MOVE_END = EDIT_START + SIZES[9]
 # 13: refresh_price, 14: frozen, 15: keeps_funds(cannot), 16: lp,
 # 19: board_cnt, 20: deploy_cap, 21: bench_cnt, 22: equip_cnt, 23: stash_cnt,
 # 30: has_option_popup, 31: has_reward_offer, 32: active_bonds_cnt,
-# 33: max_bond_tier, 34: total_layers, 62: prep_total_s, 63: prep_remaining_s.
+# 33: max_bond_tier, 34: total_layers (symlog), 54: active_layers (symlog),
+# 62: prep_total_s, 63: prep_remaining_s.
 PHASE_COLS = (
     0, 1, 10, 11, 12, 13, 14, 15, 16,
-    19, 20, 21, 22, 23, 30, 31, 32, 33, 34, 62, 63,
+    19, 20, 21, 22, 23, 30, 31, 32, 33, 34, 54, 62, 63,
 )
 
 BOND_CTX_DIM = tac.TACTICAL_NUM_BONDS + tac.TACTICAL_BOND_FEAT_DIM  # 26 + 18 = 44
@@ -88,21 +91,79 @@ def legal_mask(x):
     mask[:, EDIT_START:MOVE_END].view(-1, 8, 144).masked_fill_(
         current & board[:, :, 2:3].bool(), False
     )
+    # History-dependent exclusions can be facing-specific. Keep the exact
+    # same sparse list for rollout, PPO replay and the reference policy.
+    if "blocked" in x:
+        rows, actions = x["blocked"]
+        filtered = mask.clone()
+        filtered[rows, actions] = False
+        mask = torch.where(filtered.any(1, keepdim=True), filtered, mask)
     return mask
 
 
-def distribution(types, logits, legal, groups):
+LOGIT_SOFT_CAP = 20.0
+BILINEAR_LOG_SCALE_LIMIT = 2.0
+
+
+def _rms_norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Parameter-free RMS normalization for scale-bounded bilinear heads."""
+    return x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + eps)
+
+
+def _centered_soft_cap(
+    x: torch.Tensor, mask: torch.Tensor, cap: float
+) -> torch.Tensor:
+    """Subtract mean over legal entries, then apply symmetric cap * tanh(x / cap)."""
+    if cap <= 0:
+        return x
+    m = mask.to(x.dtype)
+    mean = (x * m).sum(dim=1, keepdim=True) / m.sum(dim=1, keepdim=True).clamp_min(1.0)
+    return cap * torch.tanh((x - mean) / cap)
+
+
+def distribution(types, logits, legal, groups, *, soft_cap=LOGIT_SOFT_CAP, temperature=1.0):
     """Compute log p(type) + log p(action|type) in FP32, including empty groups."""
-    flat = logits.float().masked_fill(~legal, -1e9)
+    if not math.isfinite(temperature) or temperature <= 0:
+        raise ValueError("temperature must be finite and positive")
+    flat = logits.float()
     gi = groups.expand_as(flat)
-    maxima = flat.new_full(types.shape, -1e9).scatter_reduce(
-        1, gi, flat.detach(), "amax"
+    counts = torch.zeros_like(types, dtype=flat.dtype).scatter_add_(
+        1, gi, legal.to(flat.dtype)
     )
-    shifted = flat - maxima.gather(1, gi)
-    sums = torch.zeros_like(maxima).scatter_add(1, gi, shifted.exp() * legal)
-    present = sums > 0
-    kind = F.log_softmax(types.float().masked_fill(~present, -1e9), dim=1)
-    cond = shifted - sums.clamp_min(1).log().gather(1, gi)
+    present = counts > 0
+
+    if soft_cap is not None and soft_cap > 0:
+        grp_sum = torch.zeros_like(counts).scatter_add_(
+            1, gi, torch.where(legal, flat, torch.zeros_like(flat))
+        )
+        grp_mean = grp_sum / counts.clamp_min(1.0)
+        flat = soft_cap * torch.tanh((flat - grp_mean.gather(1, gi)) / soft_cap)
+
+    # Temper the two distributions separately after capping. Reweighting the
+    # flat joint distribution would bias types with different numbers of actions.
+    if temperature != 1.0:
+        flat = flat / temperature
+    neg_inf = torch.finfo(flat.dtype).min
+    masked = flat.masked_fill(~legal, neg_inf)
+    maxima = flat.new_full(types.shape, neg_inf).scatter_reduce(
+        1, gi, masked.detach(), "amax"
+    )
+    shifted = (flat - maxima.gather(1, gi)).masked_fill(~legal, -1e9)
+    exp_s = torch.where(legal, shifted.exp(), torch.zeros_like(shifted))
+    sums = torch.zeros_like(maxima).scatter_add(1, gi, exp_s)
+
+    type_logits = types.float()
+    if soft_cap is not None and soft_cap > 0:
+        type_logits = _centered_soft_cap(type_logits, present, soft_cap)
+    if temperature != 1.0:
+        type_logits = type_logits / temperature
+    kind = F.log_softmax(type_logits.masked_fill(~present, -1e9), dim=1)
+
+    # Use torch.where rather than sums.clamp_min(1): clamp_min(1) has zero gradient
+    # at sums == 1.0 (1-legal or high-confidence groups), which leaks a -1.0 phantom
+    # gradient on -logp and drives logits toward +inf.
+    safe_sums = torch.where(present, sums, torch.ones_like(sums))
+    cond = shifted - safe_sums.log().gather(1, gi)
     joint = (cond + kind.gather(1, gi)).masked_fill(~legal, -1e9)
     return joint, kind
 
@@ -156,11 +217,33 @@ def imitation_loss(logp, action, field, kind=None, edits=None, groups=None):
     return -target.mean()
 
 
+class ValueHead(nn.Sequential):
+    """Keep the original value.0 / value.2 checkpoint keys and scalar interface."""
+
+    def forward(self, features, *, return_aux=False):
+        hidden = self[1](self[0](features))
+        value = self[2](hidden)
+        if not return_aux:
+            return value
+        if self.aux is None:
+            raise ValueError("auxiliary predictions require aux_heads=True")
+        return value, torch.cat([head(hidden) for head in self.aux.values()], dim=1)
+
+
 class Policy(nn.Module):
     fields = ("tile", "bond", "shop", "unit", "choice", "wave")
 
-    def __init__(self, width=192, layers=6, heads=6):
+    def __init__(
+        self,
+        width=192,
+        layers=6,
+        heads=6,
+        *,
+        aux_heads=False,
+        logit_soft_cap=LOGIT_SOFT_CAP,
+    ):
         super().__init__()
+        self.logit_soft_cap = float(logit_soft_cap)
         # Exact zero-collision per-domain entity embeddings.
         self.chess_emb = nn.Embedding(CHESS_VOCAB_SIZE, 64, padding_idx=0)
         self.subprof_emb = nn.Embedding(SUBPROF_VOCAB_SIZE, 16, padding_idx=0)
@@ -272,25 +355,48 @@ class Policy(nn.Module):
             nn.Linear(64, len(SIZES)),
         )
         # Enriched critic reads global + pooled board units + pooled active bonds.
-        self.value = nn.Sequential(
+        self.value = ValueHead(
             nn.Linear(3 * width, width), nn.GELU(), nn.Linear(width, 1)
         )
         self.single = nn.ModuleDict(
             {
-                k: nn.Linear(width, 1)
+                k: nn.Linear(width, 1, bias=False)
                 for k in ("buy", "sell", "destroy", "retreat", "choice")
             }
         )
         self.equip = nn.Linear(width, 64)
         self.wearer = nn.Linear(width, 64)
+        self.equip_log_scale = nn.Parameter(torch.zeros(()))
         self.mover = nn.Linear(width, 64)
         self.tile_dir = nn.Linear(width, 64 * 4)
+        self.move_log_scale = nn.Parameter(torch.zeros(()))
         self.register_buffer(
             "groups",
             torch.repeat_interleave(torch.arange(len(SIZES)), torch.tensor(SIZES)),
         )
 
-    def forward(self, x):
+        self.value.aux = None
+        if aux_heads:
+            # Keep policy initialization and subsequent sampling RNG unchanged.
+            with torch.random.fork_rng(devices=[]):
+                self.value.aux = nn.ModuleDict({
+                    "battle": nn.Linear(width, 2),
+                    "growth": nn.Linear(width, 2),
+                    "assault": nn.Linear(width, 1),
+                })
+
+    def load_weights(self, weights):
+        """Allow only the complete optional head group to differ on init/eval."""
+        prefix = "value.aux."
+        source_aux = any(k.startswith(prefix) for k in weights)
+        if self.value.aux is None and source_aux:
+            weights = {k: v for k, v in weights.items() if not k.startswith(prefix)}
+        elif self.value.aux is not None and not source_aux:
+            weights = {**weights, **{k: v for k, v in self.state_dict().items()
+                                     if k.startswith(prefix)}}
+        self.load_state_dict(weights)
+
+    def forward(self, x, *, return_aux=False, temperature=1.0):
         g = x["global_vec"].clone()
         g[:, 29] = 0  # no access to the bot's command-target availability
         dt = g.dtype
@@ -526,68 +632,109 @@ class Policy(nn.Module):
         ignore = ~torch.cat(valid, 1)
         for block in self.blocks:
             hidden = block(hidden, src_key_padding_mask=ignore)
-        glob, tile, bond_h, shop, unit, choice, _ = self.norm(hidden).split(
-            [v.shape[1] for v in seq], dim=1
-        )
-        glob = glob[:, 0]
 
-        def score(key, vec):
-            return self.single[key](vec).squeeze(-1)
+        # Keep final normalization, policy/value heads, and hierarchical softmax in
+        # FP32 so BF16 trunk autocast never causes quantization ties or BC/PPO drift.
+        with torch.amp.autocast(device_type=hidden.device.type, enabled=False):
+            hidden_f = self.norm(hidden.float())
+            glob, tile, bond_h, shop, unit, choice, _ = hidden_f.split(
+                [v.shape[1] for v in seq], dim=1
+            )
+            glob = glob[:, 0]
 
-        pieces, items = unit[:, :18], unit[:, 18:]
-        equip = self.equip(items) @ self.wearer(pieces).transpose(1, 2) / 8
-        dest = self.tile_dir(tile).reshape(len(tile), -1, 64)
-        move = self.mover(pieces) @ dest.transpose(1, 2) / 8
-        one = glob.new_zeros(len(glob), 1)
-        flat = torch.cat(
-            (
-                score("buy", shop),
-                one,
-                one,
-                one,
-                score("sell", pieces),
-                score("destroy", items),
-                one,
-                equip.flatten(1),
-                move.flatten(1),
-                score("retreat", pieces[:, 10:]),
-                one,
-                score("choice", choice),
-            ),
-            1,
-        )
-        legal = legal_mask(x)
-        # Gym encodes both a new deployment and a bench swap as a placement.
-        # Tile feature 21 is visible occupancy. A swap edits an existing layout.
-        occupied = x["tile_tokens"][:, :, 21].bool()
-        groups = self.groups.expand_as(legal).clone()
-        groups[:, MOVE_START:EDIT_START].view(-1, 10, 36, 4).masked_fill_(
-            occupied[:, None, :, None], 9
-        )
-        available = (
-            g.new_zeros(len(g), len(SIZES)).scatter_add_(1, groups, legal.float()) > 0
-        )
-        total_s = g[:, 62]
-        rem_s = g[:, 63]
-        elapsed = torch.where(
-            total_s > 0, 1.0 - rem_s / total_s.clamp_min(1e-4), 0.0
-        ).clamp(0.0, 1.0)
-        phase = torch.cat((available.float(), g[:, PHASE_COLS], elapsed[:, None]), 1)
-        joint, kind = distribution(
-            self.types(glob) + self.context(phase), flat, legal, groups
-        )
+            def score(key, vec):
+                return self.single[key](vec).squeeze(-1)
 
-        # Critic pools global + deployed board units + currently active bonds.
-        board_m = (x["unit_tokens"][:, 10:18, 2] > 0.5).to(glob.dtype).unsqueeze(-1)
-        board_pool = (pieces[:, 10:] * board_m).sum(1) / board_m.sum(1).clamp_min(1.0)
-        act_b = (
-            ((x["bond_mask"] > 0) & (x["bond_tokens"][:, :, 10] > 0.5))
-            .to(glob.dtype)
-            .unsqueeze(-1)
-        )
-        bond_pool = (bond_h * act_b).sum(1) / act_b.sum(1).clamp_min(1.0)
-        val_in = torch.cat((glob, board_pool, bond_pool), dim=-1)
-        return joint, kind, self.value(val_in).squeeze(-1), legal, groups
+            pieces, items = unit[:, :18], unit[:, 18:]
+            equip_scale = (
+                self.equip_log_scale.float()
+                .clamp(-BILINEAR_LOG_SCALE_LIMIT, BILINEAR_LOG_SCALE_LIMIT)
+                .exp()
+                / 8.0
+            )
+            equip = (
+                _rms_norm(self.equip(items))
+                @ _rms_norm(self.wearer(pieces)).transpose(1, 2)
+                * equip_scale
+            )
+            dest = self.tile_dir(tile).reshape(len(tile), -1, 64)
+            move_scale = (
+                self.move_log_scale.float()
+                .clamp(-BILINEAR_LOG_SCALE_LIMIT, BILINEAR_LOG_SCALE_LIMIT)
+                .exp()
+                / 8.0
+            )
+            move = (
+                _rms_norm(self.mover(pieces))
+                @ _rms_norm(dest).transpose(1, 2)
+                * move_scale
+            )
+            one = glob.new_zeros(len(glob), 1)
+            flat = torch.cat(
+                (
+                    score("buy", shop),
+                    one,
+                    one,
+                    one,
+                    score("sell", pieces),
+                    score("destroy", items),
+                    one,
+                    equip.flatten(1),
+                    move.flatten(1),
+                    score("retreat", pieces[:, 10:]),
+                    one,
+                    score("choice", choice),
+                ),
+                1,
+            )
+            legal = legal_mask(x)
+            # Gym encodes both a new deployment and a bench swap as a placement.
+            # Tile feature 21 is visible occupancy. A swap edits an existing layout.
+            occupied = x["tile_tokens"][:, :, 21].bool()
+            groups = self.groups.expand_as(legal).clone()
+            groups[:, MOVE_START:EDIT_START].view(-1, 10, 36, 4).masked_fill_(
+                occupied[:, None, :, None], 9
+            )
+            available = (
+                glob.new_zeros(len(glob), len(SIZES)).scatter_add_(
+                    1, groups, legal.float()
+                )
+                > 0
+            )
+            g_f = g.float()
+            total_s = g_f[:, 62]
+            rem_s = g_f[:, 63]
+            elapsed = torch.where(
+                total_s > 0, 1.0 - rem_s / total_s.clamp_min(1e-4), 0.0
+            ).clamp(0.0, 1.0)
+            phase = torch.cat(
+                (available.float(), g_f[:, PHASE_COLS], elapsed[:, None]), 1
+            )
+            joint, kind = distribution(
+                self.types(glob) + self.context(phase),
+                flat,
+                legal,
+                groups,
+                soft_cap=self.logit_soft_cap,
+                temperature=temperature,
+            )
+
+            # Critic pools global + deployed board units + currently active bonds.
+            board_m = (x["unit_tokens"][:, 10:18, 2] > 0.5).float().unsqueeze(-1)
+            board_pool = (pieces[:, 10:] * board_m).sum(1) / board_m.sum(1).clamp_min(
+                1.0
+            )
+            act_b = (
+                ((x["bond_mask"] > 0) & (x["bond_tokens"][:, :, 10] > 0.5))
+                .float()
+                .unsqueeze(-1)
+            )
+            bond_pool = (bond_h * act_b).sum(1) / act_b.sum(1).clamp_min(1.0)
+            val_in = torch.cat((glob, board_pool, bond_pool), dim=-1)
+            if return_aux:
+                value, aux = self.value(val_in, return_aux=True)
+                return joint, kind, value.squeeze(-1), legal, groups, aux
+            return joint, kind, self.value(val_in).squeeze(-1), legal, groups
 
     def greedy(self, joint, kind, groups):
         selected = kind.argmax(1, keepdim=True)

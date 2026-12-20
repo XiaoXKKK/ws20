@@ -74,7 +74,7 @@ def probe(data, checkpoints, device):
             for key in ("model", "ema_model"):
                 if key not in state:
                     continue
-                model.load_state_dict(state[key])
+                model.load_weights(state[key])
                 probs = []
                 for i in range(0, len(x), 64):
                     _, kind, _, legal, _ = model(unpack_tactical_binary_batch(x[i:i+64], device))
